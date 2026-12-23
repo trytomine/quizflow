@@ -1,10 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Cloud,
+  Copy,
   Download,
   Eye,
   EyeOff,
+  Link2,
   Loader2,
+  QrCode,
+  RefreshCw,
   RotateCcw,
   Save,
   Sparkles,
@@ -14,6 +20,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { AppSettings } from '../../shared/types';
+import { generateSyncCode, validateSyncCode } from '../../shared/engine';
 import {
   IS_STATIC_MODE,
   exportProgressSnapshotApi,
@@ -22,6 +29,8 @@ import {
   testAiConnectionApi,
   updateSettingsApi,
 } from '../api';
+import { buildSyncPairUrl, clearCloudSyncData, runCloudSync } from '../sync';
+import { QrCodeSvg } from './QrCodeSvg';
 
 interface SettingsModalProps {
   open: boolean;
@@ -67,6 +76,18 @@ export function SettingsModal({
   const [mergeNotice, setMergeNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const progressFileRef = useRef<HTMLInputElement>(null);
 
+  const [syncCode, setSyncCode] = useState(settings.sync?.code ?? '');
+  const [syncServerUrl, setSyncServerUrl] = useState(settings.sync?.serverUrl ?? '');
+  const [lastSyncedAt, setLastSyncedAt] = useState(settings.sync?.lastSyncedAt ?? '');
+  const [syncing, setSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showQr, setShowQr] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedPairLink, setCopiedPairLink] = useState(false);
+  const [confirmRegenerate, setConfirmRegenerate] = useState(false);
+  const [confirmClearCloud, setConfirmClearCloud] = useState(false);
+  const [clearingCloud, setClearingCloud] = useState(false);
+
   useEffect(() => {
     if (open) {
       setBaseUrl(settings.ai.baseUrl);
@@ -74,10 +95,19 @@ export function SettingsModal({
       setModel(settings.ai.model);
       setClearStreak(settings.wrongBookClearStreak);
       setInstantFeedback(settings.instantFeedback);
+      setSyncCode(settings.sync?.code ?? '');
+      setSyncServerUrl(settings.sync?.serverUrl ?? '');
+      setLastSyncedAt(settings.sync?.lastSyncedAt ?? '');
       setTestResult(null);
       setConfirmReset(false);
       setConfirmDeleteBank(false);
       setMergeNotice(null);
+      setSyncNotice(null);
+      setShowQr(false);
+      setCopiedCode(false);
+      setCopiedPairLink(false);
+      setConfirmRegenerate(false);
+      setConfirmClearCloud(false);
     }
   }, [open, settings]);
 
@@ -106,12 +136,113 @@ export function SettingsModal({
         ai: { baseUrl, apiKey, model },
         wrongBookClearStreak: clearStreak,
         instantFeedback,
+        sync: {
+          code: syncCode.trim(),
+          serverUrl: syncServerUrl.trim(),
+          ...(lastSyncedAt ? { lastSyncedAt } : {}),
+        },
       });
       onSaved(updated);
       onClose();
     } finally {
       setSaving(false);
     }
+  }
+
+  function handleGenerateCode(force = false) {
+    if (syncCode.trim() && !force) {
+      setConfirmRegenerate(true);
+      return;
+    }
+    const next = generateSyncCode();
+    setSyncCode(next);
+    setConfirmRegenerate(false);
+    setConfirmClearCloud(false);
+    setSyncNotice(null);
+    setShowQr(true);
+  }
+
+  async function handleCopyText(text: string, target: 'code' | 'link') {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (target === 'code') {
+        setCopiedCode(true);
+        window.setTimeout(() => setCopiedCode(false), 1800);
+      } else {
+        setCopiedPairLink(true);
+        window.setTimeout(() => setCopiedPairLink(false), 1800);
+      }
+    } catch {
+      setSyncNotice({ ok: false, text: '复制失败，请手动选中复制。' });
+    }
+  }
+
+  async function handleCloudSync() {
+    setSyncing(true);
+    setSyncNotice(null);
+    setConfirmRegenerate(false);
+    setConfirmClearCloud(false);
+    try {
+      const result = await runCloudSync({
+        code: syncCode,
+        serverUrl: syncServerUrl,
+      });
+      setSyncCode(result.settings.sync?.code ?? syncCode);
+      setSyncServerUrl(result.settings.sync?.serverUrl ?? syncServerUrl);
+      setLastSyncedAt(result.syncedAt);
+      onSaved(result.settings);
+      onProgressMerged?.();
+      setSyncNotice({
+        ok: true,
+        text: `同步完成（共 ${result.cloudStats.totalBanks} 个题库）：本地新增 ${result.localMerge.addedCount} 题、更新 ${result.localMerge.updatedCount} 题。`,
+      });
+    } catch (err: unknown) {
+      setSyncNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : '云端同步失败，请稍后重试。',
+      });
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleClearCloud() {
+    setClearingCloud(true);
+    setSyncNotice(null);
+    try {
+      await clearCloudSyncData({
+        code: syncCode,
+        serverUrl: syncServerUrl,
+      });
+      setConfirmClearCloud(false);
+      setSyncNotice({ ok: true, text: '已清空该同步码对应的云端进度副本（本地记录不受影响）。' });
+    } catch (err: unknown) {
+      setSyncNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : '清空云端副本失败。',
+      });
+    } finally {
+      setClearingCloud(false);
+    }
+  }
+
+  let isSyncCodeValid = false;
+  try {
+    if (syncCode.trim()) {
+      validateSyncCode(syncCode);
+      isSyncCodeValid = true;
+    }
+  } catch {
+    isSyncCodeValid = false;
+  }
+
+  const pairUrl = isSyncCodeValid ? buildSyncPairUrl(syncCode, syncServerUrl) : null;
+
+  function formatSyncTime(iso: string): string {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   async function handleResetProgress() {
@@ -342,9 +473,214 @@ export function SettingsModal({
             </div>
           </section>
 
+          {/* Cloud Progress Sync (Sync Code + QR) */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                <Cloud className="h-3.5 w-3.5 text-indigo-600" />
+                <span>云端进度同步（同步码 + 二维码）</span>
+              </div>
+              {lastSyncedAt && (
+                <span className="text-[11px] text-slate-400 tabular-nums">
+                  上次同步 {formatSyncTime(lastSyncedAt)}
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/50 p-3.5">
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                每个同步码独立隔离，无需注册登录；仅同步做题进度、错题本与笔记，不同步题库图片与 API Key。
+              </p>
+
+              {!IS_STATIC_MODE ? (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">
+                    云同步地址（Cloudflare 网页版地址）
+                  </label>
+                  <input
+                    type="url"
+                    value={syncServerUrl}
+                    onChange={(e) => setSyncServerUrl(e.target.value)}
+                    placeholder="https://quizflow.你的子域.workers.dev"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                  />
+                </div>
+              ) : (
+                <div className="text-[11px] text-emerald-700/90">
+                  已自动连接当前网页的云端同步服务。
+                </div>
+              )}
+
+              <div>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-slate-600">同步码</label>
+                  {confirmRegenerate ? (
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      <span className="text-amber-700">替换当前同步码？</span>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRegenerate(false)}
+                        className="rounded bg-white px-1.5 py-0.5 text-slate-600 ring-1 ring-slate-200"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleGenerateCode(true)}
+                        className="rounded bg-indigo-600 px-1.5 py-0.5 font-medium text-white"
+                      >
+                        确认生成
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleGenerateCode(false)}
+                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700"
+                    >
+                      生成新同步码
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={syncCode}
+                    onChange={(e) => {
+                      setSyncCode(e.target.value);
+                      setConfirmRegenerate(false);
+                      setConfirmClearCloud(false);
+                    }}
+                    placeholder="点击右上角生成，或粘贴另一台设备的同步码"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                  />
+                  {syncCode.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(syncCode.trim(), 'code')}
+                      title="复制同步码"
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-600 hover:bg-slate-50"
+                    >
+                      {copiedCode ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>{copiedCode ? '已复制' : '复制'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={syncing || !isSyncCodeValid}
+                  onClick={() => void handleCloudSync()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {syncing ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>{syncing ? '同步中...' : '立即同步（双向合并）'}</span>
+                </button>
+
+                {isSyncCodeValid && (
+                  <button
+                    type="button"
+                    onClick={() => setShowQr((v) => !v)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <QrCode className="h-3.5 w-3.5 text-indigo-600" />
+                    <span>{showQr ? '收起二维码' : '配对二维码'}</span>
+                  </button>
+                )}
+
+                {isSyncCodeValid && (
+                  confirmClearCloud ? (
+                    <div className="ml-auto flex items-center gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearCloud(false)}
+                        className="rounded-md bg-white px-2 py-1 text-slate-600 ring-1 ring-slate-200"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={clearingCloud}
+                        onClick={() => void handleClearCloud()}
+                        className="rounded-md bg-rose-600 px-2 py-1 font-medium text-white disabled:opacity-50"
+                      >
+                        {clearingCloud ? '清空中...' : '确认清空云端'}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearCloud(true)}
+                      className="ml-auto text-[11px] text-slate-400 hover:text-rose-600"
+                    >
+                      清空云端副本
+                    </button>
+                  )
+                )}
+              </div>
+
+              {showQr && isSyncCodeValid && (
+                <div className="flex flex-col items-center gap-2.5 rounded-xl border border-slate-200/80 bg-white p-3.5 text-center">
+                  {pairUrl ? (
+                    <>
+                      <QrCodeSvg value={pairUrl} size={160} className="rounded-lg ring-1 ring-slate-100" />
+                      <p className="text-[11px] leading-relaxed text-slate-500">
+                        用手机扫码打开即可自动绑定同一同步码并合并进度（同步码仅保存在链接井号后，不经服务器日志）。
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyText(pairUrl, 'link')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        {copiedPairLink ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-600" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5 text-indigo-600" />
+                        )}
+                        <span>{copiedPairLink ? '已复制配对链接' : '复制配对链接'}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <p className="text-[11px] leading-relaxed text-amber-700">
+                      请先在上方填写你的 Cloudflare 网页版地址，才能生成手机可扫码打开的配对二维码。
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {syncNotice && (
+                <div
+                  className={`flex items-start gap-1.5 rounded-lg px-2.5 py-2 text-[11px] ${
+                    syncNotice.ok
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {syncNotice.ok ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>{syncNotice.text}</span>
+                </div>
+              )}
+            </div>
+          </section>
+
           {/* Progress Backup & Smart Merge */}
           <section className="space-y-3">
-            <div className="text-xs font-semibold text-slate-800">进度备份与合并（跨端迁移）</div>
+            <div className="text-xs font-semibold text-slate-800">离线进度文件（手动备份与合并）</div>
             <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/50 p-3.5">
               <p className="text-[11px] leading-relaxed text-slate-500">
                 电脑与手机之间可通过几十 KB 的进度文件合并刷题记录、错题本、标记与笔记——按题号智能合并，较新记录优先，不会覆盖另一端已刷的新题。

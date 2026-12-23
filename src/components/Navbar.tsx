@@ -6,6 +6,7 @@ import {
   FolderPlus,
   Layers,
   LayoutGrid,
+  RefreshCw,
   Settings,
   Sparkles,
 } from 'lucide-react';
@@ -19,10 +20,14 @@ interface NavbarProps {
   activeTab: NavTab;
   hasPracticeSession: boolean;
   aiConfigured: boolean;
+  syncReady?: boolean;
+  syncing?: boolean;
+  syncSuccess?: boolean;
   onSelectBank: (bankId: string) => void;
   onChangeTab: (tab: NavTab) => void;
   onOpenImport: () => void;
   onOpenSettings: () => void;
+  onQuickSync?: () => void;
 }
 
 export function Navbar({
@@ -31,10 +36,14 @@ export function Navbar({
   activeTab,
   hasPracticeSession,
   aiConfigured,
+  syncReady = false,
+  syncing = false,
+  syncSuccess = false,
   onSelectBank,
   onChangeTab,
   onOpenImport,
   onOpenSettings,
+  onQuickSync,
 }: NavbarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -166,8 +175,28 @@ export function Navbar({
           })}
         </nav>
 
-        {/* Right: Quick Import (mobile) + Settings (desktop) */}
+        {/* Right: Quick Sync + Quick Import (mobile) + Settings (desktop) */}
         <div className="flex items-center gap-1">
+          {syncReady && onQuickSync && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={onQuickSync}
+              title={syncing ? '正在云端同步...' : '一键云端同步进度'}
+              className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors disabled:opacity-60 ${
+                syncSuccess
+                  ? 'bg-emerald-50 text-emerald-600'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-indigo-600'
+              }`}
+            >
+              {syncSuccess ? (
+                <Check className="h-4 w-4" />
+              ) : (
+                <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin text-indigo-600' : ''}`} />
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenImport}

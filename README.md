@@ -82,19 +82,22 @@
 
 ---
 
-## 四、手机便携版（离线 PWA）与跨端进度合并
+## 四、手机便携版（离线 PWA）与跨端云同步
 
-QuizFlow 支持构建为纯前端离线网页版（PWA），数据全部保存在手机浏览器本地（IndexedDB），支持 **添加到主屏幕** 后断网刷题：
+QuizFlow 支持构建为离线网页版（PWA），题库与图片全部保存在各自浏览器的本地存储（IndexedDB），**不同人打开同一个网址天然完全隔离、互不干扰**，支持 **添加到主屏幕** 后断网刷题：
 
 1. **导入题库到手机**：在电脑版 QuizFlow 的「题库」页点击 **「导出包」** 生成 `.zip` 题库包，通过微信/QQ 发到手机，在手机版点击 **「导入 .zip 题库包」** 即可完整导入题目、配图与公式。
-2. **电脑 ↔ 手机合并进度**：打开 **「设置」→「进度备份与合并」**，导出几十 KB 的 `.json` 进度备份发给另一端点击 **「导入并合并进度」**，系统会按题号智能合并较新的作答、错题本、标记与笔记，不会覆盖另一端已刷的新题。
+2. **云端进度同步（同步码 + 二维码）**：
+   - 打开 **「设置」→「云端进度同步」**，点击 **「生成新同步码」**（无需注册登录，每人独立同步码，云端仅保存几十 KB 的做题进度/错题本/笔记，不同步题库与 API Key）。
+   - 电脑端填好已部署的 Cloudflare 网页版地址后，点击 **「配对二维码」**，手机扫码即可自动绑定同一同步码并双向合并进度；之后在顶部栏点一下同步图标即可一键同步。
+3. **离线进度文件（备用）**：若不想连云端，也可在「设置」底部导出/导入 `.json` 进度文件手动合并，同样按题号保留较新记录。
 
-### 免费部署到 Cloudflare Pages（手机随时打开）
+### 免费部署到 Cloudflare Workers（含云同步 KV）
 
 1. 将本仓库推送到 GitHub（`.gitignore` 已自动排除本地 `data/` 题库、进度与 API 密钥）。
-2. 登录 Cloudflare Dashboard → **Workers & Pages** → **Create** → **Pages** → **Connect to Git**，选择本仓库：
+2. 登录 Cloudflare Dashboard → **Workers & Pages** → **Create** → **Import a repository**，选择本仓库：
    - **Build command**：`npm run build:web`
-   - **Build output directory**：`dist`
+   - **Deploy command**：`npx wrangler deploy`（仓库内置 `wrangler.jsonc`，会自动配置静态资源、`/api/sync/*` 同步接口并自动创建 `SYNC_KV` 命名空间）
 3. 部署完成后即可获得专属 HTTPS 网址；手机浏览器打开后选择 **「添加到主屏幕 / 安装应用」** 即可离线使用（微信内请先点右上角「在浏览器中打开」）。
 
 ---
@@ -108,7 +111,7 @@ npm install          # 安装依赖
 npm run dev          # 启动桌面版开发服务器 (http://localhost:5173)
 npm run dev:web      # 启动手机静态版本地调试 (IndexedDB 纯前端模式)
 npm run build        # 类型检查并构建桌面版前端到 dist/
-npm run build:web    # 类型检查并构建离线 PWA 静态版到 dist/ (Cloudflare Pages 用)
+npm run build:web    # 类型检查并构建离线 PWA 静态版到 dist/ (Cloudflare Workers 用)
 npm run start        # 启动本地生产服务 (http://localhost:3175)
 npm run package      # 重新打包 Windows 免环境便携版到 release/
 npm run quiz -- --help  # 使用本地 CLI 与外部 Agent 协作

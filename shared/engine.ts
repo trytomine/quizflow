@@ -16,6 +16,7 @@ import type {
   SelfGrade,
   SourceDocumentIndex,
   SubmitAnswerResult,
+  SyncSettings,
 } from './types.js';
 
 export const VALID_TYPES = new Set<QuestionType>([
@@ -539,8 +540,26 @@ export function applyBackfillAnswersToBank(
   };
 }
 
+function normalizeSyncSettings(raw?: Partial<SyncSettings> | null): SyncSettings | undefined {
+  if (!raw) return undefined;
+  const code = typeof raw.code === 'string' ? raw.code.trim() : '';
+  const serverUrl =
+    typeof raw.serverUrl === 'string' ? raw.serverUrl.trim().replace(/\/+$/, '') : '';
+  const lastSyncedAt =
+    typeof raw.lastSyncedAt === 'string' && raw.lastSyncedAt.trim()
+      ? raw.lastSyncedAt.trim()
+      : undefined;
+  if (!code && !serverUrl && !lastSyncedAt) return undefined;
+  return {
+    code,
+    serverUrl,
+    ...(lastSyncedAt ? { lastSyncedAt } : {}),
+  };
+}
+
 export function normalizeSettings(existing?: Partial<AppSettings> | null): AppSettings {
   if (!existing) return structuredClone(DEFAULT_SETTINGS);
+  const sync = normalizeSyncSettings(existing.sync);
   return {
     ai: {
       baseUrl: existing.ai?.baseUrl ?? DEFAULT_SETTINGS.ai.baseUrl,
@@ -558,12 +577,27 @@ export function normalizeSettings(existing?: Partial<AppSettings> | null): AppSe
     ...(typeof existing.lastBankId === 'string' && existing.lastBankId.trim()
       ? { lastBankId: existing.lastBankId.trim() }
       : {}),
+    ...(sync ? { sync } : {}),
   };
 }
 
 export function mergeSettingsPatch(current: AppSettings, patch: Partial<AppSettings>): AppSettings {
   const nextLastBankId =
     patch.lastBankId !== undefined ? patch.lastBankId.trim() || undefined : current.lastBankId;
+  const nextSync =
+    patch.sync !== undefined
+      ? normalizeSyncSettings({
+          code: patch.sync.code !== undefined ? patch.sync.code : (current.sync?.code ?? ''),
+          serverUrl:
+            patch.sync.serverUrl !== undefined
+              ? patch.sync.serverUrl
+              : (current.sync?.serverUrl ?? ''),
+          lastSyncedAt:
+            patch.sync.lastSyncedAt !== undefined
+              ? patch.sync.lastSyncedAt
+              : current.sync?.lastSyncedAt,
+        })
+      : current.sync;
   return {
     ai: {
       baseUrl: patch.ai?.baseUrl !== undefined ? patch.ai.baseUrl.trim() : current.ai.baseUrl,
@@ -577,6 +611,7 @@ export function mergeSettingsPatch(current: AppSettings, patch: Partial<AppSetti
     instantFeedback:
       typeof patch.instantFeedback === 'boolean' ? patch.instantFeedback : current.instantFeedback,
     ...(nextLastBankId ? { lastBankId: nextLastBankId } : {}),
+    ...(nextSync ? { sync: nextSync } : {}),
   };
 }
 
@@ -1309,4 +1344,41 @@ export function validateProgressSnapshot(raw: unknown): ProgressSnapshot {
     exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : now,
     banks,
   };
+}
+
+// ============================================================================
+// Cloud Sync Code Helpers (Browser + Node + Cloudflare Worker)
+// ============================================================================
+
+export const SYNC_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function normalizeSyncCode(raw: string): string {
+  return raw.trim().replace(/\s+/g, '').toUpperCase();
+}
+
+export function validateSyncCode(raw: string): string {
+  const code = normalizeSyncCode(raw);
+  const alnumCount = code.replace(/-/g, '').length;
+  if (
+    code.length < 12 ||
+    code.length > 64 ||
+    !/^[A-Z0-9-]+$/.test(code) ||
+    alnumCount < 12
+  ) {
+    throw new Error('同步码格式无效：需包含至少 12 位字母或数字（可含短横线）。');
+  }
+  return code;
+}
+
+export function generateSyncCode(): string {
+  const bytes = new Uint8Array(16);
+  if (!globalThis.crypto?.getRandomValues) {
+    throw new Error('当前环境不支持安全随机数生成。');
+  }
+  globalThis.crypto.getRandomValues(bytes);
+  let chars = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    chars += SYNC_CODE_ALPHABET[bytes[i] & 31];
+  }
+  return `QF-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}-${chars.slice(12, 16)}`;
 }

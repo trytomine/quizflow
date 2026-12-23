@@ -74,11 +74,18 @@ export interface AiSettings {
   model: string;
 }
 
+export interface SyncSettings {
+  code: string;
+  serverUrl: string;
+  lastSyncedAt?: string;
+}
+
 export interface AppSettings {
   ai: AiSettings;
   wrongBookClearStreak: number;
   instantFeedback: boolean;
   lastBankId?: string;
+  sync?: SyncSettings;
 }
 
 export interface ChapterStat {
@@ -289,4 +296,16 @@ export interface ProgressMergeStats {
   addedCount: number;
   updatedCount: number;
   keptLocalCount: number;
+}
+
+export interface CloudSyncResponse {
+  snapshot: ProgressSnapshot;
+  updatedAt: string;
+  wroteCloud: boolean;
+  stats: {
+    totalBanks: number;
+    addedCount: number;
+    updatedCount: number;
+    keptCloudCount: number;
+  };
 }
