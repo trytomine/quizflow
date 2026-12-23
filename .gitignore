@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+*.tmp
+.DS_Store
+data/banks/
+data/progress/
+data/assets/
+data/sources/
+data/settings.json
+data/.imports/
