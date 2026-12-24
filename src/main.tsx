@@ -3,12 +3,9 @@ import { createRoot } from 'react-dom/client';
 import 'katex/dist/katex.min.css';
 import './index.css';
 import { App } from './App';
+import { initPwaUpdater } from './pwaUpdate';
 
-if (import.meta.env.VITE_QUIZFLOW_MODE === 'static' && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
-  });
-}
+initPwaUpdater();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

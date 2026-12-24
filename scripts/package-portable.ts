@@ -1,14 +1,26 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import AdmZip from 'adm-zip';
 import { build as esbuild } from 'esbuild';
 import { PROJECT_ROOT } from '../shared/store.js';
+import {
+  APP_REPO_SLUG,
+  UPDATE_MANIFEST_ASSET,
+  UPDATE_ZIP_ASSET,
+  normalizeVersion,
+} from '../shared/version.js';
+import type { UpdateManifest } from '../shared/types.js';
 
 const RELEASE_DIR = path.join(PROJECT_ROOT, 'release');
 const BUNDLE_NAME = 'QuizFlow-Portable';
 const BUNDLE_DIR = path.join(RELEASE_DIR, BUNDLE_NAME);
 const ZIP_PATH = path.join(RELEASE_DIR, 'QuizFlow-Windows-Portable.zip');
+const UPDATE_ZIP_PATH = path.join(RELEASE_DIR, UPDATE_ZIP_ASSET);
+const UPDATE_MANIFEST_PATH = path.join(RELEASE_DIR, UPDATE_MANIFEST_ASSET);
 
+// Pure 7-bit ASCII labels and messages (CRLF) to avoid Windows cmd.exe UTF-8 label/parse bugs
 const LAUNCHER_BAT = [
   '@echo off',
   'setlocal',
@@ -16,13 +28,41 @@ const LAUNCHER_BAT = [
   'title QuizFlow',
   '',
   'set "ROOT=%~dp0"',
+  'set "QUIZFLOW_LAUNCHER=bat-v2"',
+  'set "OPEN_ARG=--open"',
   '',
   'if not exist "%ROOT%runtime\\node.exe" goto :missing_node',
   'if not exist "%ROOT%app\\server.mjs" goto :missing_server',
   '',
-  '"%ROOT%runtime\\node.exe" "%ROOT%app\\server.mjs" --open',
+  ':start_loop',
+  'if exist "%ROOT%.update\\pending\\app\\server.mjs" goto :apply_update',
+  '"%ROOT%runtime\\node.exe" "%ROOT%app\\server.mjs" %OPEN_ARG%',
+  'if "%ERRORLEVEL%"=="42" goto :restart_after_update',
   'if errorlevel 1 goto :run_error',
   'goto :eof',
+  '',
+  ':restart_after_update',
+  'set "OPEN_ARG="',
+  'goto :start_loop',
+  '',
+  ':apply_update',
+  'echo.',
+  'echo ============================================================',
+  'echo   [QuizFlow] Applying staged update (keeping your data)...',
+  'echo ============================================================',
+  '"%ROOT%runtime\\node.exe" "%ROOT%.update\\apply-pending.mjs" "%ROOT%"',
+  'if errorlevel 1 goto :update_failed',
+  'set "OPEN_ARG="',
+  'goto :start_loop',
+  '',
+  ':update_failed',
+  'echo.',
+  'echo ============================================================',
+  'echo   [ERROR] Failed to apply update. Previous version kept.',
+  'echo ============================================================',
+  'echo.',
+  'pause',
+  'exit /b 1',
   '',
   ':missing_node',
   'echo.',
@@ -138,7 +178,39 @@ const GUIDE_TXT = [
   '    - 漏图/错图纠错：点「溯源/纠错」可看 Word 原文，或在原 PDF 页面直接框选裁剪补图，也支持 Ctrl+V 粘贴截图替换。',
   '    - 在「题库」页点「回填答案」可批量补全/替换标准答案；点「导出包」可生成 .zip 题库包发给朋友一键导入。',
   '',
+  'Q5：以后有新版本怎么升级？会覆盖我的题库和刷题进度吗？',
+  'A5：不会！点右上角齿轮「设置」->「版本与更新」->「检查更新」：',
+  '    - 发现新版本后点「一键更新并重启」，程序只会下载几 MB 的轻量程序更新包，自动校验并原地重启。',
+  '    - 你的 data 文件夹（所有题库、错题本、进度、图片与 API 设置）会 100% 完整保留。',
+  '    - 如果网络连不上 GitHub，也可以让朋友发一个 quizflow-update.zip，点「导入本地更新包」同样一键无损升级。',
+  '',
 ].join('\r\n');
+
+function parseCliArgs(argv: string[]): {
+  clean: boolean;
+  updateOnly: boolean;
+  tag?: string;
+  notes?: string;
+} {
+  let clean = false;
+  let updateOnly = false;
+  let tag: string | undefined;
+  let notes: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--clean') clean = true;
+    else if (arg === '--update-only') updateOnly = true;
+    else if (arg === '--tag' && argv[i + 1]) {
+      tag = argv[i + 1];
+      i += 1;
+    } else if (arg === '--notes' && argv[i + 1]) {
+      notes = argv[i + 1];
+      i += 1;
+    }
+  }
+  return { clean, updateOnly, tag, notes };
+}
 
 async function copyDir(src: string, dest: string): Promise<void> {
   await fs.mkdir(dest, { recursive: true });
@@ -154,8 +226,40 @@ async function copyDir(src: string, dest: string): Promise<void> {
   }
 }
 
+async function addDirToZip(zip: AdmZip, srcDir: string, zipPrefix: string): Promise<void> {
+  const entries = await fs.readdir(srcDir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const fullPath = path.join(srcDir, entry.name);
+    const zipPath = zipPrefix ? `${zipPrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      await addDirToZip(zip, fullPath, zipPath);
+    } else if (entry.isFile()) {
+      const data = await fs.readFile(fullPath);
+      zip.addFile(zipPath, data);
+    }
+  }
+}
+
+async function sha256File(filePath: string): Promise<{ sha256: string; size: number }> {
+  const buf = await fs.readFile(filePath);
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  return { sha256, size: buf.byteLength };
+}
+
+async function readAppVersion(): Promise<string> {
+  const raw = await fs.readFile(path.join(PROJECT_ROOT, 'package.json'), 'utf8');
+  const parsed = JSON.parse(raw) as { version?: string };
+  return normalizeVersion(parsed.version ?? '1.1.0');
+}
+
 async function main(): Promise<void> {
-  console.log('[1/5] 运行前端构建与类型检查 (npm run build)...');
+  const opts = parseCliArgs(process.argv.slice(2));
+  const version = await readAppVersion();
+  const tag = opts.tag?.trim() || `v${version}`;
+  const defaultWorkerUrl = (process.env.QUIZFLOW_DEFAULT_WORKER_URL ?? '').trim();
+
+  console.log(`[1/6] 运行前端构建与类型检查 (npm run build, v${version})...`);
   const buildCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   const buildRes = spawnSync(buildCmd, ['run', 'build'], {
     cwd: PROJECT_ROOT,
@@ -166,7 +270,8 @@ async function main(): Promise<void> {
     throw new Error(`npm run build failed with exit code ${buildRes.status ?? -1}`);
   }
 
-  console.log('[2/5] 准备便携包目录结构...');
+  console.log('[2/6] 准备便携包目录结构...');
+  await fs.mkdir(RELEASE_DIR, { recursive: true });
   try {
     await fs.rm(BUNDLE_DIR, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
   } catch (err: unknown) {
@@ -177,13 +282,15 @@ async function main(): Promise<void> {
     }
   }
   await fs.mkdir(path.join(BUNDLE_DIR, 'app'), { recursive: true });
-  await fs.mkdir(path.join(BUNDLE_DIR, 'runtime'), { recursive: true });
   await fs.mkdir(path.join(BUNDLE_DIR, 'data', 'banks'), { recursive: true });
   await fs.mkdir(path.join(BUNDLE_DIR, 'data', 'progress'), { recursive: true });
   await fs.mkdir(path.join(BUNDLE_DIR, 'data', 'assets'), { recursive: true });
   await fs.mkdir(path.join(BUNDLE_DIR, 'data', 'sources'), { recursive: true });
+  if (!opts.updateOnly) {
+    await fs.mkdir(path.join(BUNDLE_DIR, 'runtime'), { recursive: true });
+  }
 
-  console.log('[3/5] 打包后端单文件服务 (app/server.mjs)...');
+  console.log('[3/6] 打包后端单文件服务 (app/server.mjs) 并写入版本元数据...');
   await esbuild({
     entryPoints: [path.join(PROJECT_ROOT, 'server', 'index.ts')],
     outfile: path.join(BUNDLE_DIR, 'app', 'server.mjs'),
@@ -191,55 +298,127 @@ async function main(): Promise<void> {
     platform: 'node',
     format: 'esm',
     target: 'node22',
+    define: {
+      __APP_VERSION__: JSON.stringify(version),
+      __QUIZFLOW_DEFAULT_WORKER_URL__: JSON.stringify(defaultWorkerUrl),
+    },
     banner: {
       js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
     },
   });
 
-  console.log('[4/5] 复制前端产物、题库、图片资产、运行环境与使用说明...');
+  await fs.writeFile(
+    path.join(BUNDLE_DIR, 'app', 'version.json'),
+    JSON.stringify(
+      {
+        version,
+        tag,
+        builtAt: new Date().toISOString(),
+        portable: true,
+        ...(defaultWorkerUrl ? { defaultWorkerUrl } : {}),
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  console.log('[4/6] 复制前端产物、文档与启动脚本...');
   await copyDir(path.join(PROJECT_ROOT, 'dist'), path.join(BUNDLE_DIR, 'dist'));
-
-  const srcBanksDir = path.join(PROJECT_ROOT, 'data', 'banks');
-  const bankFiles = (await fs.readdir(srcBanksDir)).filter((f) => f.endsWith('.json'));
-  for (const file of bankFiles) {
-    await fs.copyFile(
-      path.join(srcBanksDir, file),
-      path.join(BUNDLE_DIR, 'data', 'banks', file),
-    );
-  }
-
-  for (const sub of ['assets', 'sources'] as const) {
-    const srcSub = path.join(PROJECT_ROOT, 'data', sub);
-    const stat = await fs.stat(srcSub).catch(() => null);
-    if (stat?.isDirectory()) {
-      await copyDir(srcSub, path.join(BUNDLE_DIR, 'data', sub));
-    }
-  }
-
-  await fs.copyFile(process.execPath, path.join(BUNDLE_DIR, 'runtime', 'node.exe'));
   await fs.copyFile(path.join(PROJECT_ROOT, 'README.md'), path.join(BUNDLE_DIR, 'README.md'));
   await fs.writeFile(path.join(BUNDLE_DIR, '使用说明.txt'), GUIDE_TXT, 'utf8');
   await fs.writeFile(path.join(BUNDLE_DIR, '启动QuizFlow.bat'), LAUNCHER_BAT, 'utf8');
 
-  console.log('[5/5] 压缩生成 Windows 便携版 ZIP...');
-  await fs.rm(ZIP_PATH, { force: true });
-  const psCommand = `Compress-Archive -Path '${BUNDLE_DIR.replace(/'/g, "''")}' -DestinationPath '${ZIP_PATH.replace(/'/g, "''")}' -Force`;
-  const zipRes = spawnSync('powershell.exe', ['-NoProfile', '-Command', psCommand], {
-    cwd: PROJECT_ROOT,
-    stdio: 'inherit',
-  });
-  if (zipRes.status !== 0) {
-    throw new Error(`Compress-Archive failed with exit code ${zipRes.status ?? -1}`);
+  console.log(`[5/6] 生成轻量增量更新包 (${UPDATE_ZIP_ASSET})...`);
+  const updateZip = new AdmZip();
+  await addDirToZip(updateZip, path.join(BUNDLE_DIR, 'app'), 'app');
+  await addDirToZip(updateZip, path.join(BUNDLE_DIR, 'dist'), 'dist');
+  for (const docFile of ['启动QuizFlow.bat', '使用说明.txt', 'README.md']) {
+    const content = await fs.readFile(path.join(BUNDLE_DIR, docFile));
+    updateZip.addFile(docFile, content);
+  }
+  await fs.rm(UPDATE_ZIP_PATH, { force: true });
+  updateZip.writeZip(UPDATE_ZIP_PATH);
+  const updateZipInfo = await sha256File(UPDATE_ZIP_PATH);
+
+  let bankFiles: string[] = [];
+  let portableZipInfo: { sha256: string; size: number } | null = null;
+
+  if (!opts.updateOnly) {
+    if (!opts.clean) {
+      const srcBanksDir = path.join(PROJECT_ROOT, 'data', 'banks');
+      const banksStat = await fs.stat(srcBanksDir).catch(() => null);
+      if (banksStat?.isDirectory()) {
+        bankFiles = (await fs.readdir(srcBanksDir)).filter((f) => f.endsWith('.json'));
+        for (const file of bankFiles) {
+          await fs.copyFile(
+            path.join(srcBanksDir, file),
+            path.join(BUNDLE_DIR, 'data', 'banks', file),
+          );
+        }
+      }
+      for (const sub of ['assets', 'sources'] as const) {
+        const srcSub = path.join(PROJECT_ROOT, 'data', sub);
+        const stat = await fs.stat(srcSub).catch(() => null);
+        if (stat?.isDirectory()) {
+          await copyDir(srcSub, path.join(BUNDLE_DIR, 'data', sub));
+        }
+      }
+    }
+
+    await fs.copyFile(process.execPath, path.join(BUNDLE_DIR, 'runtime', 'node.exe'));
+
+    console.log('[6/6] 压缩生成 Windows 完整便携版 ZIP...');
+    await fs.rm(ZIP_PATH, { force: true });
+    const psCommand = `Compress-Archive -Path '${BUNDLE_DIR.replace(/'/g, "''")}' -DestinationPath '${ZIP_PATH.replace(/'/g, "''")}' -Force`;
+    const zipRes = spawnSync('powershell.exe', ['-NoProfile', '-Command', psCommand], {
+      cwd: PROJECT_ROOT,
+      stdio: 'inherit',
+    });
+    if (zipRes.status !== 0) {
+      throw new Error(`Compress-Archive failed with exit code ${zipRes.status ?? -1}`);
+    }
+    portableZipInfo = await sha256File(ZIP_PATH);
+  } else {
+    console.log('[6/6] 已跳过完整便携包（--update-only 模式）。');
   }
 
-  const zipStat = await fs.stat(ZIP_PATH);
-  const sizeMb = (zipStat.size / (1024 * 1024)).toFixed(2);
+  const manifest: UpdateManifest = {
+    format: 'quizflow-update-manifest-v1',
+    version,
+    tag,
+    publishedAt: new Date().toISOString(),
+    releaseUrl: `https://github.com/${APP_REPO_SLUG}/releases/tag/${encodeURIComponent(tag)}`,
+    notes: opts.notes?.trim() || `QuizFlow ${tag} 版本更新`,
+    updateZip: {
+      name: UPDATE_ZIP_ASSET,
+      size: updateZipInfo.size,
+      sha256: updateZipInfo.sha256,
+    },
+    ...(portableZipInfo
+      ? {
+          portableZip: {
+            name: `QuizFlow-Windows-Portable-${tag}.zip`,
+            size: portableZipInfo.size,
+            sha256: portableZipInfo.sha256,
+          },
+        }
+      : {}),
+  };
+  await fs.writeFile(UPDATE_MANIFEST_PATH, JSON.stringify(manifest, null, 2), 'utf8');
+
+  const updateMb = (updateZipInfo.size / (1024 * 1024)).toFixed(2);
   console.log('');
   console.log('============================================================');
-  console.log('  QuizFlow Windows 便携版打包完成！');
-  console.log(`  压缩包路径：${ZIP_PATH}`);
-  console.log(`  压缩包大小：${sizeMb} MB`);
-  console.log(`  已内置题库：${bankFiles.join(', ') || '(无)'}`);
+  console.log(`  QuizFlow v${version} 打包完成！`);
+  console.log(`  轻量更新包：${UPDATE_ZIP_PATH} (${updateMb} MB)`);
+  console.log(`  更新清单  ：${UPDATE_MANIFEST_PATH}`);
+  console.log(`  更新包SHA ：${updateZipInfo.sha256}`);
+  if (portableZipInfo) {
+    const portableMb = (portableZipInfo.size / (1024 * 1024)).toFixed(2);
+    console.log(`  完整便携包：${ZIP_PATH} (${portableMb} MB)`);
+    console.log(`  已内置题库：${opts.clean ? '(纯净版，无内置题库)' : bankFiles.join(', ') || '(无)'}`);
+  }
   console.log('  隐私检查  ：未包含个人答题进度 (data/progress) 与 API 设置');
   console.log('============================================================');
 }

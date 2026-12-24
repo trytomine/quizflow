@@ -102,6 +102,34 @@ QuizFlow 支持构建为离线网页版（PWA），题库与图片全部保存�
 
 ---
 
+## 五、基于 GitHub Releases 的自动版本更新
+
+QuizFlow 内置了完整的客户端版本检测与更新能力：
+
+- **Windows 便携版（一键原地无损升级）**：
+  - 打开 **「设置」→「版本与更新」→「检查更新」**，发现新版本后点击 **「一键更新并重启」**。
+  - 程序仅下载几 MB 的轻量更新包（`quizflow-update.zip`），完成 **SHA-256 校验** 与路径白名单检查后自动备份旧版并原地重启，**`data/`（全部题库、进度、错题、图片、API 设置）与 `runtime/` 100% 保留**。
+  - 若目标机器完全断网或连不上 GitHub，也支持直接点击 **「导入本地更新包 (.zip)」** 进行离线原地升级。
+- **网页端 / 手机 PWA**：
+  - 检测到新版 Service Worker 就绪时，顶部自动弹出 **「新版网页已就绪，点击刷新即可生效」** 提示条，点击即无损切换新版。
+- **更新通道与 Cloudflare 转发加速**：
+  - 默认开启 **「云端转发」**（复用你的 Cloudflare Worker `/api/update/*` 只读转发接口，带边缘缓存与流式透传、不消耗 KV 额度、仅白名单转发轻量更新包；不可用时自动降级直连 GitHub）。
+  - 用户可在设置中自由切换为 **「直连 GitHub」**、填写 **「自定义转发地址」** 或 **「自定义 GitHub 镜像前缀」**。
+  - 仓库维护者如未来需要临时关闭 Worker 转发，只需在 Cloudflare Worker 环境变量中设置 `DISABLE_UPDATE_PROXY=1` 即可一键熔断（客户端会自动降级直连 GitHub）。
+
+### 如何发布新版本（GitHub Actions 全自动打包）
+
+1. 在 `package.json` 更新版本号（如 `1.1.0`）并提交到 `main`。
+2. 推送版本标签触发 `.github/workflows/release.yml`：
+   ```bash
+   git tag v1.1.0
+   git push origin v1.1.0
+   ```
+3. GitHub Actions 会自动在 `windows-latest` 上构建纯净便携包（不含任何私人题库），并自动发布 GitHub Release，挂载 `quizflow-update.zip`、`update-manifest.json` 和 `QuizFlow-Windows-Portable-v1.1.0.zip`。
+4. *可选*：在 GitHub 仓库 **Settings → Secrets and variables → Actions → Variables** 中添加变量 `QUIZFLOW_WORKER_URL`（填你的 Cloudflare Worker 网址），之后自动打出的便携包即可开箱默认走你的云端转发加速。
+
+---
+
 ## 附录：开发者与命令行说明（普通用户可忽略）
 
 如果你是在源码仓库中开发或维护本项目（需要 Node.js 22+）：
@@ -114,5 +142,6 @@ npm run build        # 类型检查并构建桌面版前端到 dist/
 npm run build:web    # 类型检查并构建离线 PWA 静态版到 dist/ (Cloudflare Workers 用)
 npm run start        # 启动本地生产服务 (http://localhost:3175)
 npm run package      # 重新打包 Windows 免环境便携版到 release/
+npm run package:update  # 仅生成几 MB 的轻量增量更新包 release/quizflow-update.zip
 npm run quiz -- --help  # 使用本地 CLI 与外部 Agent 协作
 ```

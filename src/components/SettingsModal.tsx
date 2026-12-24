@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   Check,
   CheckCircle2,
   Cloud,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   Link2,
@@ -19,8 +21,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { AppSettings } from '../../shared/types';
+import type {
+  AppSettings,
+  UpdateCheckResult,
+  UpdateInfoResponse,
+  UpdateSource,
+} from '../../shared/types';
 import { generateSyncCode, validateSyncCode } from '../../shared/engine';
+import { DEFAULT_UPDATE_SETTINGS, GITHUB_RELEASES_URL } from '../../shared/version';
 import {
   IS_STATIC_MODE,
   exportProgressSnapshotApi,
@@ -30,6 +38,13 @@ import {
   updateSettingsApi,
 } from '../api';
 import { buildSyncPairUrl, clearCloudSyncData, runCloudSync } from '../sync';
+import {
+  CURRENT_APP_VERSION,
+  applyLocalUpdateZipApi,
+  applyOnlineUpdateApi,
+  checkForUpdatesApi,
+} from '../update';
+import { applyPwaUpdate } from '../pwaUpdate';
 import { QrCodeSvg } from './QrCodeSvg';
 
 interface SettingsModalProps {
@@ -37,11 +52,16 @@ interface SettingsModalProps {
   settings: AppSettings;
   activeBankId: string | null;
   activeBankTitle?: string;
+  updateInfo?: UpdateInfoResponse | null;
+  updateCheck?: UpdateCheckResult | null;
+  pwaUpdateReady?: boolean;
   onClose: () => void;
   onSaved: (settings: AppSettings) => void;
   onProgressReset: () => void;
   onProgressMerged?: () => void;
   onDeleteBank?: (bankId: string) => Promise<void> | void;
+  onUpdateChecked?: (result: UpdateCheckResult) => void;
+  onUpdateRestarting?: (targetVersion: string) => void;
 }
 
 const MODEL_PRESETS = ['gpt-4o-mini', 'deepseek-chat', 'gemini-2.5-flash', 'qwen-plus'];
@@ -51,11 +71,16 @@ export function SettingsModal({
   settings,
   activeBankId,
   activeBankTitle,
+  updateInfo,
+  updateCheck,
+  pwaUpdateReady = false,
   onClose,
   onSaved,
   onProgressReset,
   onProgressMerged,
   onDeleteBank,
+  onUpdateChecked,
+  onUpdateRestarting,
 }: SettingsModalProps) {
   const [baseUrl, setBaseUrl] = useState(settings.ai.baseUrl);
   const [apiKey, setApiKey] = useState(settings.ai.apiKey);
@@ -88,6 +113,24 @@ export function SettingsModal({
   const [confirmClearCloud, setConfirmClearCloud] = useState(false);
   const [clearingCloud, setClearingCloud] = useState(false);
 
+  const [updateAutoCheck, setUpdateAutoCheck] = useState(
+    settings.update?.autoCheck ?? DEFAULT_UPDATE_SETTINGS.autoCheck,
+  );
+  const [updateSource, setUpdateSource] = useState<UpdateSource>(
+    settings.update?.source ?? DEFAULT_UPDATE_SETTINGS.source,
+  );
+  const [updateCustomProxyUrl, setUpdateCustomProxyUrl] = useState(
+    settings.update?.customProxyUrl ?? '',
+  );
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [localUpdateResult, setLocalUpdateResult] = useState<UpdateCheckResult | null>(
+    updateCheck ?? null,
+  );
+  const [updateNotice, setUpdateNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [copiedGitCmd, setCopiedGitCmd] = useState(false);
+  const localUpdateFileRef = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
     if (open) {
       setBaseUrl(settings.ai.baseUrl);
@@ -98,6 +141,12 @@ export function SettingsModal({
       setSyncCode(settings.sync?.code ?? '');
       setSyncServerUrl(settings.sync?.serverUrl ?? '');
       setLastSyncedAt(settings.sync?.lastSyncedAt ?? '');
+      setUpdateAutoCheck(settings.update?.autoCheck ?? DEFAULT_UPDATE_SETTINGS.autoCheck);
+      setUpdateSource(settings.update?.source ?? DEFAULT_UPDATE_SETTINGS.source);
+      setUpdateCustomProxyUrl(settings.update?.customProxyUrl ?? '');
+      setLocalUpdateResult(updateCheck ?? null);
+      setUpdateNotice(null);
+      setCopiedGitCmd(false);
       setTestResult(null);
       setConfirmReset(false);
       setConfirmDeleteBank(false);
@@ -109,7 +158,7 @@ export function SettingsModal({
       setConfirmRegenerate(false);
       setConfirmClearCloud(false);
     }
-  }, [open, settings]);
+  }, [open, settings, updateCheck]);
 
   if (!open) return null;
 
@@ -141,11 +190,104 @@ export function SettingsModal({
           serverUrl: syncServerUrl.trim(),
           ...(lastSyncedAt ? { lastSyncedAt } : {}),
         },
+        update: {
+          autoCheck: updateAutoCheck,
+          source: updateSource,
+          customProxyUrl: updateCustomProxyUrl.trim(),
+          ...(settings.update?.lastCheckedAt
+            ? { lastCheckedAt: settings.update.lastCheckedAt }
+            : {}),
+          ...(settings.update?.ignoredVersion
+            ? { ignoredVersion: settings.update.ignoredVersion }
+            : {}),
+        },
       });
       onSaved(updated);
       onClose();
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleCheckUpdate() {
+    setCheckingUpdate(true);
+    setUpdateNotice(null);
+    try {
+      const res = await checkForUpdatesApi({
+        source: updateSource,
+        customProxyUrl: updateCustomProxyUrl.trim(),
+      });
+      setLocalUpdateResult(res);
+      onUpdateChecked?.(res);
+      if (!res.hasRelease) {
+        setUpdateNotice({
+          ok: true,
+          text: `当前为 v${res.currentVersion}，GitHub 暂未发布正式 Release。`,
+        });
+      } else if (res.hasUpdate && res.latestVersion) {
+        setUpdateNotice({
+          ok: true,
+          text: `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）！`,
+        });
+      } else {
+        setUpdateNotice({
+          ok: true,
+          text: `已是最新版本（v${res.currentVersion}）。`,
+        });
+      }
+    } catch (err: unknown) {
+      setUpdateNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : '检查更新失败，请检查网络连接。',
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleApplyOnlineUpdate() {
+    setApplyingUpdate(true);
+    setUpdateNotice(null);
+    try {
+      const res = await applyOnlineUpdateApi({
+        tag: localUpdateResult?.tag,
+        source: updateSource,
+        customProxyUrl: updateCustomProxyUrl.trim(),
+      });
+      onClose();
+      onUpdateRestarting?.(res.targetVersion || localUpdateResult?.latestVersion || '');
+    } catch (err: unknown) {
+      setUpdateNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : '下载或应用更新失败。',
+      });
+      setApplyingUpdate(false);
+    }
+  }
+
+  async function handleApplyLocalUpdateZip(file: File) {
+    setApplyingUpdate(true);
+    setUpdateNotice(null);
+    try {
+      const res = await applyLocalUpdateZipApi(file);
+      onClose();
+      onUpdateRestarting?.(res.targetVersion);
+    } catch (err: unknown) {
+      setUpdateNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : '导入本地更新包失败。',
+      });
+      setApplyingUpdate(false);
+    }
+  }
+
+  async function handleCopyGitCommand() {
+    try {
+      await navigator.clipboard.writeText('git pull && npm install');
+      setCopiedGitCmd(true);
+      window.setTimeout(() => setCopiedGitCmd(false), 1800);
+    } catch {
+      setUpdateNotice({ ok: false, text: '复制失败，请手动执行 git pull && npm install。' });
     }
   }
 
@@ -740,6 +882,263 @@ export function SettingsModal({
                   <span>{mergeNotice.text}</span>
                 </div>
               )}
+            </div>
+          </section>
+
+          {/* Version & Auto-Update */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                <ArrowUpCircle className="h-3.5 w-3.5 text-indigo-600" />
+                <span>版本与更新</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono font-medium text-slate-600">
+                  v{updateInfo?.version || CURRENT_APP_VERSION}
+                </span>
+                <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700">
+                  {IS_STATIC_MODE
+                    ? '网页 PWA'
+                    : updateInfo?.runtimeMode === 'portable'
+                      ? 'Windows 便携版'
+                      : '源码模式'}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/50 p-3.5">
+              {/* Check & Action Row */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={checkingUpdate || applyingUpdate}
+                  onClick={() => void handleCheckUpdate()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {checkingUpdate ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5 text-indigo-600" />
+                  )}
+                  <span>{checkingUpdate ? '正在检查...' : '检查更新'}</span>
+                </button>
+
+                {IS_STATIC_MODE && pwaUpdateReady && (
+                  <button
+                    type="button"
+                    onClick={() => applyPwaUpdate()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>立即刷新生效新版</span>
+                  </button>
+                )}
+
+                {!IS_STATIC_MODE && updateInfo?.canSelfUpdate && (
+                  <>
+                    <input
+                      ref={localUpdateFileRef}
+                      type="file"
+                      accept=".zip,application/zip"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void handleApplyLocalUpdateZip(file);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={applyingUpdate}
+                      onClick={() => localUpdateFileRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <Upload className="h-3.5 w-3.5 text-slate-500" />
+                      <span>导入本地更新包 (.zip)</span>
+                    </button>
+                  </>
+                )}
+
+                <a
+                  href={localUpdateResult?.releaseUrl || GITHUB_RELEASES_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <span>GitHub 发布页</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+
+              {/* Update Available Card */}
+              {localUpdateResult?.hasUpdate && localUpdateResult.latestVersion && (
+                <div className="space-y-2.5 rounded-lg border border-indigo-200 bg-indigo-50/60 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-indigo-900">
+                      发现新版本 v{localUpdateResult.latestVersion}
+                      {localUpdateResult.updateZip?.size ? (
+                        <span className="ml-1.5 font-normal text-indigo-700/80">
+                          （轻量更新包约 {(localUpdateResult.updateZip.size / (1024 * 1024)).toFixed(1)} MB）
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                      通道：
+                      {localUpdateResult.usedChannel === 'worker'
+                        ? '云端转发'
+                        : localUpdateResult.usedChannel === 'mirror'
+                          ? '自定义镜像'
+                          : '直连 GitHub'}
+                    </span>
+                  </div>
+
+                  {localUpdateResult.notes && (
+                    <pre className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-md bg-white/80 p-2 font-sans text-[11px] leading-relaxed text-slate-600">
+                      {localUpdateResult.notes}
+                    </pre>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!IS_STATIC_MODE && updateInfo?.canSelfUpdate ? (
+                      <button
+                        type="button"
+                        disabled={applyingUpdate}
+                        onClick={() => void handleApplyOnlineUpdate()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {applyingUpdate ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {applyingUpdate
+                            ? '正在下载并校验更新包...'
+                            : '一键更新并重启（保留题库与进度）'}
+                        </span>
+                      </button>
+                    ) : IS_STATIC_MODE ? (
+                      <button
+                        type="button"
+                        onClick={() => applyPwaUpdate()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>刷新获取最新版</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyGitCommand()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
+                      >
+                        {copiedGitCmd ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        <span>{copiedGitCmd ? '已复制命令' : '复制 git pull && npm install'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {localUpdateResult?.fallbackNotice && (
+                <div className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800">
+                  {localUpdateResult.fallbackNotice}
+                </div>
+              )}
+
+              {updateNotice && (
+                <div
+                  className={`flex items-start gap-1.5 rounded-lg px-2.5 py-2 text-[11px] ${
+                    updateNotice.ok
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {updateNotice.ok ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>{updateNotice.text}</span>
+                </div>
+              )}
+
+              {/* Channel Configuration */}
+              <div className="space-y-2 border-t border-slate-200/70 pt-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-600">更新下载通道</span>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600">
+                    <input
+                      type="checkbox"
+                      checked={updateAutoCheck}
+                      onChange={(e) => setUpdateAutoCheck(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>启动时自动检查（每天最多 1 次）</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'worker', label: '云端转发（默认）' },
+                      { id: 'github', label: '直连 GitHub' },
+                      { id: 'mirror', label: '自定义镜像' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setUpdateSource(item.id)}
+                      className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                        updateSource === item.id
+                          ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                {updateSource === 'worker' && (
+                  <div>
+                    <input
+                      type="url"
+                      value={updateCustomProxyUrl}
+                      onChange={(e) => setUpdateCustomProxyUrl(e.target.value)}
+                      placeholder={
+                        IS_STATIC_MODE
+                          ? '留空默认使用当前站点转发（可填其他 Worker 地址）'
+                          : '选填：自定义转发地址，留空自动复用上方云同步地址'
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none"
+                    />
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                      优先经 Cloudflare 转发检查与下载（含边缘缓存），不可用时自动降级直连 GitHub。
+                    </p>
+                  </div>
+                )}
+
+                {updateSource === 'mirror' && (
+                  <div>
+                    <input
+                      type="url"
+                      value={updateCustomProxyUrl}
+                      onChange={(e) => setUpdateCustomProxyUrl(e.target.value)}
+                      placeholder="例如 https://gh-proxy.com/"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none"
+                    />
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                      将自动拼接在 GitHub Releases 下载链接前，适合自建或常用 GitHub 加速前缀。
+                    </p>
+                  </div>
+                )}
+              </div>
             </div>
           </section>
 

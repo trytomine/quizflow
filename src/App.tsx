@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, FolderPlus, Loader2, RefreshCw, X, XCircle } from 'lucide-react';
+import {
+  ArrowUpCircle,
+  CheckCircle2,
+  FolderPlus,
+  Loader2,
+  RefreshCw,
+  X,
+  XCircle,
+} from 'lucide-react';
 import type {
   AppSettings,
   BankProgress,
@@ -9,6 +17,8 @@ import type {
   QuestionBank,
   QuestionProgress,
   QuestionType,
+  UpdateCheckResult,
+  UpdateInfoResponse,
 } from '../shared/types';
 import { normalizeSyncCode, validateSyncCode } from '../shared/engine';
 import {
@@ -21,6 +31,13 @@ import {
   updateSettingsApi,
 } from './api';
 import { runCloudSync } from './sync';
+import {
+  CURRENT_APP_VERSION,
+  checkForUpdatesApi,
+  fetchUpdateInfoApi,
+  waitForServerRestart,
+} from './update';
+import { applyPwaUpdate, onPwaUpdateReady } from './pwaUpdate';
 import { MobileBottomNav, Navbar, type NavTab } from './components/Navbar';
 import { HomeView } from './components/HomeView';
 import { PracticeView, type PracticeSession } from './components/PracticeView';
@@ -88,6 +105,14 @@ export function App() {
   const [syncBanner, setSyncBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [pendingPairCode, setPendingPairCode] = useState<string | null>(null);
   const hashPairCheckedRef = useRef(false);
+
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfoResponse | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
+  const [pwaBannerDismissed, setPwaBannerDismissed] = useState(false);
+  const [restartingUpdateVersion, setRestartingUpdateVersion] = useState<string | null>(null);
+  const [restartTimedOut, setRestartTimedOut] = useState(false);
+  const autoUpdateCheckedRef = useRef(false);
 
   const loadBankDetail = useCallback(async (bankId: string) => {
     const detail = await fetchBankDetail(bankId);
@@ -372,6 +397,56 @@ export function App() {
     settings.sync?.code?.trim() && (IS_STATIC_MODE || settings.sync?.serverUrl?.trim()),
   );
 
+  useEffect(() => {
+    if (!IS_STATIC_MODE) return;
+    return onPwaUpdateReady(() => {
+      setPwaUpdateReady(true);
+      setPwaBannerDismissed(false);
+    });
+  }, []);
+
+  useEffect(() => {
+    void fetchUpdateInfoApi()
+      .then((info) => setUpdateInfo(info))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (loading || autoUpdateCheckedRef.current) return;
+    autoUpdateCheckedRef.current = true;
+
+    const upd = settings.update;
+    if (upd?.autoCheck === false) return;
+    const lastTs = upd?.lastCheckedAt ? Date.parse(upd.lastCheckedAt) : 0;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    if (Number.isFinite(lastTs) && lastTs > 0 && Date.now() - lastTs < DAY_MS) {
+      return;
+    }
+
+    void checkForUpdatesApi({
+      source: upd?.source,
+      customProxyUrl: upd?.customProxyUrl,
+    })
+      .then((res) => {
+        setUpdateCheck(res);
+      })
+      .catch(() => {
+        // Silent background check: ignore offline/network errors
+      });
+  }, [loading, settings.update]);
+
+  const handleUpdateRestarting = useCallback((targetVersion: string) => {
+    setRestartingUpdateVersion(targetVersion || '新版本');
+    setRestartTimedOut(false);
+    void waitForServerRestart(targetVersion || undefined).then((res) => {
+      if (res.ok) {
+        window.location.reload();
+      } else {
+        setRestartTimedOut(true);
+      }
+    });
+  }, []);
+
   if (loading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F7F8FA]">
@@ -379,6 +454,39 @@ export function App() {
       </div>
     );
   }
+
+  async function handleIgnoreUpdateVersion(version: string) {
+    try {
+      const updated = await updateSettingsApi({
+        update: {
+          autoCheck: settings.update?.autoCheck ?? true,
+          source: settings.update?.source ?? 'worker',
+          customProxyUrl: settings.update?.customProxyUrl ?? '',
+          ...(settings.update?.lastCheckedAt ? { lastCheckedAt: settings.update.lastCheckedAt } : {}),
+          ignoredVersion: version,
+        },
+      });
+      setSettings(updated);
+    } catch {
+      setSettings((prev) => ({
+        ...prev,
+        update: {
+          autoCheck: prev.update?.autoCheck ?? true,
+          source: prev.update?.source ?? 'worker',
+          customProxyUrl: prev.update?.customProxyUrl ?? '',
+          ...prev.update,
+          ignoredVersion: version,
+        },
+      }));
+    }
+  }
+
+  const hasUnignoredReleaseUpdate = Boolean(
+    updateCheck?.hasUpdate &&
+      updateCheck.latestVersion &&
+      updateCheck.latestVersion !== settings.update?.ignoredVersion,
+  );
+  const hasAnyUpdate = hasUnignoredReleaseUpdate || pwaUpdateReady;
 
   return (
     <div className="min-h-screen bg-[#F7F8FA]">
@@ -388,6 +496,7 @@ export function App() {
         activeTab={tab}
         hasPracticeSession={Boolean(session)}
         aiConfigured={aiConfigured}
+        hasUpdate={hasAnyUpdate}
         syncReady={syncReady}
         syncing={quickSyncing}
         syncSuccess={quickSyncSuccess}
@@ -467,6 +576,65 @@ export function App() {
             >
               <X className="h-3.5 w-3.5" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {tab !== 'practice' && pwaUpdateReady && !pwaBannerDismissed && (
+        <div className="mx-auto mt-3 max-w-5xl px-4 sm:px-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/90 px-4 py-2.5 text-xs text-indigo-900">
+            <div className="flex items-center gap-2">
+              <ArrowUpCircle className="h-4 w-4 shrink-0 text-indigo-600" />
+              <span>新版网页已就绪，点击刷新即可生效（本地题库与进度不受影响）。</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPwaBannerDismissed(true)}
+                className="rounded-lg bg-white px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50"
+              >
+                稍后
+              </button>
+              <button
+                type="button"
+                onClick={() => applyPwaUpdate()}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>立即刷新</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab !== 'practice' && hasUnignoredReleaseUpdate && updateCheck?.latestVersion && !pwaUpdateReady && (
+        <div className="mx-auto mt-3 max-w-5xl px-4 sm:px-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200/80 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-900">
+            <div className="flex items-center gap-2">
+              <ArrowUpCircle className="h-4 w-4 shrink-0 text-indigo-600" />
+              <span>
+                发现 QuizFlow 新版本{' '}
+                <strong className="font-semibold">v{updateCheck.latestVersion}</strong>
+                （当前 v{updateInfo?.version || CURRENT_APP_VERSION}）
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleIgnoreUpdateVersion(updateCheck.latestVersion!)}
+                className="rounded-lg bg-white px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50"
+              >
+                暂不提醒
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700"
+              >
+                <span>查看并更新</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -556,6 +724,7 @@ export function App() {
         activeTab={tab}
         hasPracticeSession={Boolean(session)}
         aiConfigured={aiConfigured}
+        hasUpdate={hasAnyUpdate}
         disabled={!bank}
         onChangeTab={handleChangeTab}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -567,6 +736,9 @@ export function App() {
         settings={settings}
         activeBankId={activeBankId}
         activeBankTitle={summary?.title}
+        updateInfo={updateInfo}
+        updateCheck={updateCheck}
+        pwaUpdateReady={pwaUpdateReady}
         onClose={() => setSettingsOpen(false)}
         onSaved={(updated) => setSettings(updated)}
         onProgressReset={() => {
@@ -578,7 +750,38 @@ export function App() {
           void refreshAll(activeBankId ?? undefined);
         }}
         onDeleteBank={handleDeleteBank}
+        onUpdateChecked={(res) => setUpdateCheck(res)}
+        onUpdateRestarting={handleUpdateRestarting}
       />
+
+      {restartingUpdateVersion && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-6 text-center shadow-2xl">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-indigo-50 text-indigo-600">
+              <Loader2 className="h-6 w-6 animate-spin" />
+            </div>
+            <h3 className="mt-4 text-sm font-semibold text-slate-900">
+              正在更新至 v{restartingUpdateVersion} 并重启服务
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-slate-500">
+              本地题库、错题本与刷题进度已完整保留，通常只需 3–5 秒即可自动刷新进入新版本。
+            </p>
+            {restartTimedOut && (
+              <div className="mt-4 space-y-2 rounded-xl bg-amber-50 p-3 text-[11px] text-amber-800">
+                <p>等待重启超时。请检查黑窗口是否已重新启动，然后手动刷新页面。</p>
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>立即刷新页面</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       <ImportModal
         open={importLaunch.open}

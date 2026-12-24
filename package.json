@@ -1,6 +1,6 @@
 {
   "name": "quizflow",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,6 +11,8 @@
     "preview:web": "vite preview --host 127.0.0.1 --port 4173",
     "start": "tsx server/index.ts",
     "package": "tsx scripts/package-portable.ts",
+    "package:clean": "tsx scripts/package-portable.ts --clean",
+    "package:update": "tsx scripts/package-portable.ts --update-only",
     "quiz": "tsx cli/index.ts",
     "seed:docx": "tsx scripts/import-mayuan-docx.ts"
   },

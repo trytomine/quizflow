@@ -20,6 +20,7 @@ interface NavbarProps {
   activeTab: NavTab;
   hasPracticeSession: boolean;
   aiConfigured: boolean;
+  hasUpdate?: boolean;
   syncReady?: boolean;
   syncing?: boolean;
   syncSuccess?: boolean;
@@ -36,6 +37,7 @@ export function Navbar({
   activeTab,
   hasPracticeSession,
   aiConfigured,
+  hasUpdate = false,
   syncReady = false,
   syncing = false,
   syncSuccess = false,
@@ -209,16 +211,21 @@ export function Navbar({
           <button
             type="button"
             onClick={onOpenSettings}
-            title="AI 与复习设置"
+            title={hasUpdate ? '发现新版本，点击查看更新' : 'AI 与复习设置'}
             className="relative hidden h-8 w-8 items-center justify-center rounded-full text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 sm:flex"
           >
             <Settings className="h-4 w-4" />
-            {aiConfigured && (
+            {hasUpdate ? (
+              <span
+                title="发现新版本"
+                className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-white"
+              />
+            ) : aiConfigured ? (
               <span
                 title="AI API 已配置"
                 className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-white"
               />
-            )}
+            ) : null}
           </button>
         </div>
       </div>
@@ -230,6 +237,7 @@ interface MobileBottomNavProps {
   activeTab: NavTab;
   hasPracticeSession: boolean;
   aiConfigured: boolean;
+  hasUpdate?: boolean;
   disabled?: boolean;
   onChangeTab: (tab: NavTab) => void;
   onOpenSettings: () => void;
@@ -239,6 +247,7 @@ export function MobileBottomNav({
   activeTab,
   hasPracticeSession,
   aiConfigured,
+  hasUpdate = false,
   disabled = false,
   onChangeTab,
   onOpenSettings,
@@ -282,9 +291,11 @@ export function MobileBottomNav({
         >
           <div className="relative">
             <Settings className="h-5 w-5" />
-            {aiConfigured && (
+            {hasUpdate ? (
+              <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-white" />
+            ) : aiConfigured ? (
               <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-white" />
-            )}
+            ) : null}
           </div>
           <span>设置</span>
         </button>

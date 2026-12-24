@@ -80,12 +80,71 @@ export interface SyncSettings {
   lastSyncedAt?: string;
 }
 
+export type UpdateSource = 'worker' | 'github' | 'mirror';
+
+export interface UpdateSettings {
+  autoCheck: boolean;
+  source: UpdateSource;
+  customProxyUrl?: string;
+  lastCheckedAt?: string;
+  ignoredVersion?: string;
+}
+
+export type RuntimeMode = 'portable' | 'source' | 'pwa';
+
+export interface UpdateManifestAsset {
+  name: string;
+  size: number;
+  sha256?: string;
+  downloadUrl?: string;
+}
+
+export interface UpdateManifest {
+  format: 'quizflow-update-manifest-v1';
+  version: string;
+  tag: string;
+  publishedAt: string;
+  releaseUrl: string;
+  notes: string;
+  updateZip?: UpdateManifestAsset;
+  portableZip?: UpdateManifestAsset;
+}
+
+export interface UpdateInfoResponse {
+  version: string;
+  runtimeMode: RuntimeMode;
+  canSelfUpdate: boolean;
+  repo: string;
+  defaultWorkerUrl: string;
+  state: 'idle' | 'downloading' | 'verifying' | 'staging' | 'restarting' | 'error';
+  message?: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  runtimeMode: RuntimeMode;
+  canSelfUpdate: boolean;
+  hasRelease: boolean;
+  hasUpdate: boolean;
+  latestVersion?: string;
+  tag?: string;
+  publishedAt?: string;
+  releaseUrl?: string;
+  notes?: string;
+  updateZip?: UpdateManifestAsset;
+  usedChannel: UpdateSource;
+  usedEndpoint?: string;
+  fallbackNotice?: string;
+  checkedAt: string;
+}
+
 export interface AppSettings {
   ai: AiSettings;
   wrongBookClearStreak: number;
   instantFeedback: boolean;
   lastBankId?: string;
   sync?: SyncSettings;
+  update?: UpdateSettings;
 }
 
 export interface ChapterStat {

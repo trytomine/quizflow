@@ -64,6 +64,14 @@ import {
   buildExplainPrompt,
   buildShortAnswerGradePrompt,
 } from '../shared/prompts.js';
+import {
+  MAX_UPDATE_ZIP_BYTES,
+  checkForUpdatesServer,
+  detectRuntimeInfo,
+  downloadAndStageOnlineUpdate,
+  stageUpdateZipBuffer,
+  triggerRestartForUpdate,
+} from './updater.js';
 import type {
   AnswerPatchItem,
   BankSourceIndex,
@@ -73,6 +81,7 @@ import type {
   QuestionProgress,
   SourceDocumentIndex,
   SplitStrategy,
+  UpdateSource,
 } from '../shared/types.js';
 
 const IMAGE_MIME: Record<string, string> = {
@@ -1272,6 +1281,86 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         answerFileName: body.answerFileName,
       });
       sendJson(res, 200, { prompt, count: targetQuestions.length });
+      return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Version & Auto-Update Routes
+    // ------------------------------------------------------------------
+    if (pathname === '/api/update/info' && method === 'GET') {
+      sendJson(res, 200, detectRuntimeInfo());
+      return true;
+    }
+
+    if (pathname === '/api/update/check' && method === 'POST') {
+      const body = await readJsonBody<{
+        source?: UpdateSource;
+        customProxyUrl?: string;
+      }>(req);
+      const source =
+        body.source === 'worker' || body.source === 'github' || body.source === 'mirror'
+          ? body.source
+          : undefined;
+      const result = await checkForUpdatesServer({
+        source,
+        ...(typeof body.customProxyUrl === 'string' ? { customProxyUrl: body.customProxyUrl } : {}),
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/update/apply' && method === 'POST') {
+      const body = await readJsonBody<{
+        tag?: string;
+        source?: UpdateSource;
+        customProxyUrl?: string;
+      }>(req);
+      const source =
+        body.source === 'worker' || body.source === 'github' || body.source === 'mirror'
+          ? body.source
+          : undefined;
+      const staged = await downloadAndStageOnlineUpdate({
+        ...(typeof body.tag === 'string' ? { tag: body.tag } : {}),
+        source,
+        ...(typeof body.customProxyUrl === 'string' ? { customProxyUrl: body.customProxyUrl } : {}),
+      });
+      const { launcherManaged } = triggerRestartForUpdate();
+      sendJson(res, 200, {
+        ok: true,
+        targetVersion: staged.targetVersion,
+        restarting: true,
+        launcherManaged,
+      });
+      return true;
+    }
+
+    if (pathname === '/api/update/apply-local' && method === 'POST') {
+      const info = detectRuntimeInfo();
+      if (!info.canSelfUpdate) {
+        sendJson(res, 400, {
+          error: '当前为源码运行模式，不支持导入更新包原地升级，请使用 git pull 更新。',
+        });
+        return true;
+      }
+      const body = await readJsonBody<{ base64?: string }>(req);
+      if (typeof body.base64 !== 'string' || !body.base64.trim()) {
+        sendJson(res, 400, { error: '缺少更新包文件内容（base64）。' });
+        return true;
+      }
+      const cleanBase64 = body.base64.replace(/^data:[^;]+;base64,/, '').trim();
+      const buf = Buffer.from(cleanBase64, 'base64');
+      if (buf.byteLength === 0 || buf.byteLength > MAX_UPDATE_ZIP_BYTES) {
+        sendJson(res, 400, { error: '更新包为空或超过 50 MB 安全限制。' });
+        return true;
+      }
+      const staged = await stageUpdateZipBuffer(buf);
+      const { launcherManaged } = triggerRestartForUpdate();
+      sendJson(res, 200, {
+        ok: true,
+        targetVersion: staged.targetVersion,
+        restarting: true,
+        launcherManaged,
+      });
       return true;
     }
 

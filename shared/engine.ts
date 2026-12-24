@@ -17,7 +17,10 @@ import type {
   SourceDocumentIndex,
   SubmitAnswerResult,
   SyncSettings,
+  UpdateSettings,
+  UpdateSource,
 } from './types.js';
+import { DEFAULT_UPDATE_SETTINGS } from './version.js';
 
 export const VALID_TYPES = new Set<QuestionType>([
   'single_choice',
@@ -47,6 +50,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   wrongBookClearStreak: 1,
   instantFeedback: true,
+  update: { ...DEFAULT_UPDATE_SETTINGS },
 };
 
 export function sanitizeBankId(bankId: string): string {
@@ -557,9 +561,35 @@ function normalizeSyncSettings(raw?: Partial<SyncSettings> | null): SyncSettings
   };
 }
 
+function normalizeUpdateSettings(raw?: Partial<UpdateSettings> | null): UpdateSettings {
+  const autoCheck =
+    typeof raw?.autoCheck === 'boolean' ? raw.autoCheck : DEFAULT_UPDATE_SETTINGS.autoCheck;
+  const source: UpdateSource =
+    raw?.source === 'worker' || raw?.source === 'github' || raw?.source === 'mirror'
+      ? raw.source
+      : DEFAULT_UPDATE_SETTINGS.source;
+  const customProxyUrl = typeof raw?.customProxyUrl === 'string' ? raw.customProxyUrl.trim() : '';
+  const lastCheckedAt =
+    typeof raw?.lastCheckedAt === 'string' && raw.lastCheckedAt.trim()
+      ? raw.lastCheckedAt.trim()
+      : undefined;
+  const ignoredVersion =
+    typeof raw?.ignoredVersion === 'string' && raw.ignoredVersion.trim()
+      ? raw.ignoredVersion.trim()
+      : undefined;
+  return {
+    autoCheck,
+    source,
+    customProxyUrl,
+    ...(lastCheckedAt ? { lastCheckedAt } : {}),
+    ...(ignoredVersion ? { ignoredVersion } : {}),
+  };
+}
+
 export function normalizeSettings(existing?: Partial<AppSettings> | null): AppSettings {
   if (!existing) return structuredClone(DEFAULT_SETTINGS);
   const sync = normalizeSyncSettings(existing.sync);
+  const update = normalizeUpdateSettings(existing.update);
   return {
     ai: {
       baseUrl: existing.ai?.baseUrl ?? DEFAULT_SETTINGS.ai.baseUrl,
@@ -578,6 +608,7 @@ export function normalizeSettings(existing?: Partial<AppSettings> | null): AppSe
       ? { lastBankId: existing.lastBankId.trim() }
       : {}),
     ...(sync ? { sync } : {}),
+    update,
   };
 }
 
@@ -598,6 +629,27 @@ export function mergeSettingsPatch(current: AppSettings, patch: Partial<AppSetti
               : current.sync?.lastSyncedAt,
         })
       : current.sync;
+  const curUpdate = normalizeUpdateSettings(current.update);
+  const nextUpdate =
+    patch.update !== undefined
+      ? normalizeUpdateSettings({
+          autoCheck:
+            patch.update.autoCheck !== undefined ? patch.update.autoCheck : curUpdate.autoCheck,
+          source: patch.update.source !== undefined ? patch.update.source : curUpdate.source,
+          customProxyUrl:
+            patch.update.customProxyUrl !== undefined
+              ? patch.update.customProxyUrl
+              : curUpdate.customProxyUrl,
+          lastCheckedAt:
+            patch.update.lastCheckedAt !== undefined
+              ? patch.update.lastCheckedAt
+              : curUpdate.lastCheckedAt,
+          ignoredVersion:
+            patch.update.ignoredVersion !== undefined
+              ? patch.update.ignoredVersion
+              : curUpdate.ignoredVersion,
+        })
+      : curUpdate;
   return {
     ai: {
       baseUrl: patch.ai?.baseUrl !== undefined ? patch.ai.baseUrl.trim() : current.ai.baseUrl,
@@ -612,6 +664,7 @@ export function mergeSettingsPatch(current: AppSettings, patch: Partial<AppSetti
       typeof patch.instantFeedback === 'boolean' ? patch.instantFeedback : current.instantFeedback,
     ...(nextLastBankId ? { lastBankId: nextLastBankId } : {}),
     ...(nextSync ? { sync: nextSync } : {}),
+    update: nextUpdate,
   };
 }
 

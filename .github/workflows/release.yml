@@ -1,0 +1,80 @@
+name: Release QuizFlow
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0). Leave empty to use v<package.json version>.'
+        required: false
+        type: string
+      release_notes:
+        description: 'Optional release notes summary for update-manifest.json'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Resolve release tag and verify package version
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw package.json | ConvertFrom-Json
+          $pkgVer = $pkg.version.Trim()
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "v$pkgVer"
+          }
+          $tagVer = $tag -replace '^[vV]+', ''
+          if ($tagVer -ne $pkgVer) {
+            Write-Warning "Tag version ($tagVer) differs from package.json version ($pkgVer)."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$pkgVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build clean Windows portable bundle and lightweight update zip
+        shell: pwsh
+        env:
+          QUIZFLOW_DEFAULT_WORKER_URL: ${{ vars.QUIZFLOW_WORKER_URL }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $notes = "${{ inputs.release_notes }}"
+          if ($notes -ne "") {
+            npx tsx scripts/package-portable.ts --clean --tag $tag --notes $notes
+          } else {
+            npx tsx scripts/package-portable.ts --clean --tag $tag
+          }
+          Copy-Item -Path "release/QuizFlow-Windows-Portable.zip" -Destination "release/QuizFlow-Windows-Portable-$tag.zip" -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: QuizFlow ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release/quizflow-update.zip
+            release/update-manifest.json
+            release/QuizFlow-Windows-Portable-${{ steps.meta.outputs.tag }}.zip

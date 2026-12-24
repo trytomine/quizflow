@@ -1,9 +1,22 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import { defineConfig, type PluginOption } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { handleApiRequest } from './server/router.js';
+
+function readPackageVersion(): string {
+  try {
+    const raw = fsSync.readFileSync(path.resolve(import.meta.dirname, 'package.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: string };
+    return typeof parsed.version === 'string' && parsed.version.trim()
+      ? parsed.version.trim()
+      : '1.1.0';
+  } catch {
+    return '1.1.0';
+  }
+}
 
 async function copyDirRecursive(src: string, dest: string): Promise<void> {
   await fs.mkdir(dest, { recursive: true });
@@ -34,14 +47,25 @@ async function listFilesRecursive(rootDir: string, relPrefix = ''): Promise<stri
   return results;
 }
 
-function buildServiceWorkerSource(cacheName: string, precacheUrls: string[]): string {
+function buildServiceWorkerSource(
+  cacheName: string,
+  precacheUrls: string[],
+  appVersion: string,
+): string {
   return `const CACHE_NAME = ${JSON.stringify(cacheName)};
+const APP_VERSION = ${JSON.stringify(appVersion)};
 const PRECACHE_URLS = ${JSON.stringify(precacheUrls, null, 2)};
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)).then(() => self.skipWaiting()),
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)),
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -100,6 +124,8 @@ self.addEventListener('fetch', (event) => {
 
 export default defineConfig(({ mode }) => {
   const isStatic = mode === 'static';
+  const appVersion = readPackageVersion();
+  const defaultWorkerUrl = (process.env.QUIZFLOW_DEFAULT_WORKER_URL ?? '').trim();
   const plugins: PluginOption[] = [react(), tailwindcss()];
 
   if (!isStatic) {
@@ -189,8 +215,8 @@ export default defineConfig(({ mode }) => {
             precacheSet.add(file);
           }
         }
-        const cacheName = `quizflow-pwa-${Date.now().toString(36)}`;
-        const swSource = buildServiceWorkerSource(cacheName, Array.from(precacheSet).sort());
+        const cacheName = `quizflow-pwa-${appVersion}-${Date.now().toString(36)}`;
+        const swSource = buildServiceWorkerSource(cacheName, Array.from(precacheSet).sort(), appVersion);
         await fs.writeFile(path.join(distDir, 'sw.js'), swSource, 'utf8');
       },
     });
@@ -198,6 +224,10 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins,
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __QUIZFLOW_DEFAULT_WORKER_URL__: JSON.stringify(defaultWorkerUrl),
+    },
     server: {
       port: 5173,
       host: '127.0.0.1',
