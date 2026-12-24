@@ -553,11 +553,13 @@ function normalizeSyncSettings(raw?: Partial<SyncSettings> | null): SyncSettings
     typeof raw.lastSyncedAt === 'string' && raw.lastSyncedAt.trim()
       ? raw.lastSyncedAt.trim()
       : undefined;
-  if (!code && !serverUrl && !lastSyncedAt) return undefined;
+  const autoSync = typeof raw.autoSync === 'boolean' ? raw.autoSync : undefined;
+  if (!code && !serverUrl && !lastSyncedAt && autoSync === undefined) return undefined;
   return {
     code,
     serverUrl,
     ...(lastSyncedAt ? { lastSyncedAt } : {}),
+    ...(autoSync !== undefined ? { autoSync } : {}),
   };
 }
 
@@ -627,6 +629,10 @@ export function mergeSettingsPatch(current: AppSettings, patch: Partial<AppSetti
             patch.sync.lastSyncedAt !== undefined
               ? patch.sync.lastSyncedAt
               : current.sync?.lastSyncedAt,
+          autoSync:
+            patch.sync.autoSync !== undefined
+              ? patch.sync.autoSync
+              : current.sync?.autoSync,
         })
       : current.sync;
   const curUpdate = normalizeUpdateSettings(current.update);

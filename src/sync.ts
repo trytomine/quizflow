@@ -2,6 +2,7 @@ import type {
   AppSettings,
   CloudSyncResponse,
   ProgressMergeStats,
+  ProgressSnapshot,
 } from '../shared/types';
 import { validateSyncCode } from '../shared/engine';
 import {
@@ -17,6 +18,14 @@ export interface RunCloudSyncResult {
   cloudStats: CloudSyncResponse['stats'];
   syncedAt: string;
   wroteCloud: boolean;
+}
+
+export interface PullCloudSyncResult {
+  exists: boolean;
+  updated: boolean;
+  cloudUpdatedAt: string | null;
+  localMerge: ProgressMergeStats | null;
+  settings?: AppSettings;
 }
 
 export function normalizeSyncServerUrl(raw?: string): string {
@@ -94,6 +103,7 @@ export async function checkSyncHealth(
 export async function runCloudSync(opts: {
   code: string;
   serverUrl?: string;
+  autoSync?: boolean;
 }): Promise<RunCloudSyncResult> {
   const normalizedCode = validateSyncCode(opts.code);
   const normalizedServerUrl = normalizeSyncServerUrl(opts.serverUrl);
@@ -149,6 +159,7 @@ export async function runCloudSync(opts: {
       code: normalizedCode,
       serverUrl: normalizedServerUrl,
       lastSyncedAt: syncedAt,
+      ...(opts.autoSync !== undefined ? { autoSync: opts.autoSync } : {}),
     },
   });
 
@@ -158,6 +169,98 @@ export async function runCloudSync(opts: {
     cloudStats: cloudData.stats,
     syncedAt,
     wroteCloud: Boolean(cloudData.wroteCloud),
+  };
+}
+
+export async function pullCloudSyncIfNewer(opts: {
+  code: string;
+  serverUrl?: string;
+  lastSyncedAt?: string;
+  forceMerge?: boolean;
+}): Promise<PullCloudSyncResult> {
+  const normalizedCode = validateSyncCode(opts.code);
+  const normalizedServerUrl = normalizeSyncServerUrl(opts.serverUrl);
+  const baseUrl = resolveSyncBaseUrl(normalizedServerUrl);
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/api/sync`, {
+      method: 'GET',
+      headers: {
+        'X-QuizFlow-Sync-Code': normalizedCode,
+      },
+    });
+  } catch (err: unknown) {
+    throw new Error(formatSyncNetworkError(err));
+  }
+
+  const rawText = await res.text().catch(() => '');
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+  } catch {
+    parsed = {};
+  }
+
+  if (!res.ok) {
+    const serverMsg = typeof parsed.error === 'string' ? parsed.error : '';
+    if (res.status === 404) {
+      throw new Error('该地址尚未启用云端同步接口，请确认 Cloudflare 已部署最新版 Worker。');
+    }
+    if (res.status === 503) {
+      throw new Error(serverMsg || '云端同步存储（SYNC_KV）尚未绑定。');
+    }
+    throw new Error(serverMsg || `检查云端进度失败 (${res.status})`);
+  }
+
+  const data = parsed as {
+    exists?: boolean;
+    snapshot?: ProgressSnapshot | null;
+    updatedAt?: string | null;
+  };
+
+  if (!data.exists || !data.snapshot) {
+    return {
+      exists: false,
+      updated: false,
+      cloudUpdatedAt: null,
+      localMerge: null,
+    };
+  }
+
+  const cloudUpdatedAt = typeof data.updatedAt === 'string' && data.updatedAt.trim()
+    ? data.updatedAt.trim()
+    : null;
+
+  if (!opts.forceMerge && opts.lastSyncedAt && cloudUpdatedAt) {
+    const cloudTs = Date.parse(cloudUpdatedAt);
+    const localTs = Date.parse(opts.lastSyncedAt);
+    if (Number.isFinite(cloudTs) && Number.isFinite(localTs) && cloudTs <= localTs) {
+      return {
+        exists: true,
+        updated: false,
+        cloudUpdatedAt,
+        localMerge: null,
+      };
+    }
+  }
+
+  const localMerge = await mergeProgressSnapshotApi(data.snapshot);
+  const syncedAt = cloudUpdatedAt || new Date().toISOString();
+  const updatedSettings = await updateSettingsApi({
+    sync: {
+      code: normalizedCode,
+      serverUrl: normalizedServerUrl,
+      lastSyncedAt: syncedAt,
+    },
+  });
+
+  return {
+    exists: true,
+    updated: localMerge.addedCount > 0 || localMerge.updatedCount > 0,
+    cloudUpdatedAt,
+    localMerge,
+    settings: updatedSettings,
   };
 }
 

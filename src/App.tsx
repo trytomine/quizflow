@@ -30,7 +30,7 @@ import {
   fetchSettings,
   updateSettingsApi,
 } from './api';
-import { runCloudSync } from './sync';
+import { pullCloudSyncIfNewer, runCloudSync } from './sync';
 import {
   CURRENT_APP_VERSION,
   checkForUpdatesApi,
@@ -102,9 +102,20 @@ export function App() {
 
   const [quickSyncing, setQuickSyncing] = useState(false);
   const [quickSyncSuccess, setQuickSyncSuccess] = useState(false);
+  const [syncPending, setSyncPending] = useState(false);
   const [syncBanner, setSyncBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [pendingPairCode, setPendingPairCode] = useState<string | null>(null);
   const hashPairCheckedRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const syncDirtyRef = useRef(false);
+  const lastAutoPullAtRef = useRef(0);
+  const pushDebounceTimerRef = useRef<number | null>(null);
+  const initialAutoSyncDoneRef = useRef(false);
+  const prevTabRef = useRef<NavTab>(tab);
+  const settingsRef = useRef(settings);
+  const tabRef = useRef(tab);
+  const activeBankIdRef = useRef(activeBankId);
+  const autoSyncEnabledRef = useRef(false);
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfoResponse | null>(null);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
@@ -173,12 +184,37 @@ export function App() {
     }
   }, []);
 
+  const refreshDataSilently = useCallback(async () => {
+    try {
+      const bankList = await fetchBanks();
+      setBanks(bankList);
+      const currentBankId = activeBankIdRef.current;
+      if (currentBankId && bankList.some((b) => b.id === currentBankId)) {
+        const detail = await fetchBankDetail(currentBankId);
+        setProgress(detail.progress);
+        setSummary(detail.summary);
+      }
+    } catch {
+      // Silent background refresh: ignore transient errors
+    }
+  }, []);
+
   const executeCloudSync = useCallback(
     async (code: string, serverUrl?: string, fromQr = false) => {
+      if (syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      initialAutoSyncDoneRef.current = true;
+      if (pushDebounceTimerRef.current !== null) {
+        window.clearTimeout(pushDebounceTimerRef.current);
+        pushDebounceTimerRef.current = null;
+      }
       setQuickSyncing(true);
       setQuickSyncSuccess(false);
       try {
         const result = await runCloudSync({ code, serverUrl });
+        syncDirtyRef.current = false;
+        setSyncPending(false);
+        lastAutoPullAtRef.current = Date.now();
         setSettings(result.settings);
         setQuickSyncSuccess(true);
         window.setTimeout(() => setQuickSyncSuccess(false), 2200);
@@ -190,10 +226,99 @@ export function App() {
       } catch (err: unknown) {
         showSyncToast(false, err instanceof Error ? err.message : '云端同步失败，请稍后重试。');
       } finally {
+        syncInFlightRef.current = false;
         setQuickSyncing(false);
       }
     },
     [refreshAll, showSyncToast],
+  );
+
+  const runAutoSync = useCallback(
+    async (
+      reason:
+        | 'init'
+        | 'focus'
+        | 'online'
+        | 'dirty_debounce'
+        | 'leave_practice'
+        | 'hide'
+        | 'poll',
+    ) => {
+      if (!autoSyncEnabledRef.current || syncInFlightRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      const sync = settingsRef.current.sync;
+      if (!sync?.code?.trim()) return;
+      try {
+        validateSyncCode(sync.code);
+      } catch {
+        return;
+      }
+
+      if (!syncDirtyRef.current) {
+        const now = Date.now();
+        if (reason === 'focus' && now - lastAutoPullAtRef.current < 30_000) return;
+        if (reason === 'poll' && now - lastAutoPullAtRef.current < 85_000) return;
+      }
+
+      syncInFlightRef.current = true;
+      setQuickSyncing(true);
+      try {
+        if (syncDirtyRef.current) {
+          if (pushDebounceTimerRef.current !== null) {
+            window.clearTimeout(pushDebounceTimerRef.current);
+            pushDebounceTimerRef.current = null;
+          }
+          syncDirtyRef.current = false;
+          setSyncPending(false);
+
+          try {
+            const res = await runCloudSync({
+              code: sync.code,
+              serverUrl: sync.serverUrl,
+            });
+            setSettings(res.settings);
+            lastAutoPullAtRef.current = Date.now();
+            if (res.localMerge.addedCount > 0 || res.localMerge.updatedCount > 0) {
+              await refreshDataSilently();
+            }
+            setQuickSyncSuccess(true);
+            window.setTimeout(() => setQuickSyncSuccess(false), 1800);
+          } catch {
+            // Restore dirty flag silently for retry on next event
+            syncDirtyRef.current = true;
+            setSyncPending(true);
+          }
+        } else {
+          const res = await pullCloudSyncIfNewer({
+            code: sync.code,
+            serverUrl: sync.serverUrl,
+            lastSyncedAt: sync.lastSyncedAt,
+          });
+          lastAutoPullAtRef.current = Date.now();
+          if (res.settings) {
+            setSettings(res.settings);
+          }
+          if (res.updated && res.localMerge) {
+            await refreshDataSilently();
+            setQuickSyncSuccess(true);
+            window.setTimeout(() => setQuickSyncSuccess(false), 1800);
+            if (tabRef.current !== 'practice') {
+              showSyncToast(
+                true,
+                `已从云端自动同步新进度（新增 ${res.localMerge.addedCount} 题、更新 ${res.localMerge.updatedCount} 题）。`,
+              );
+            }
+          }
+        }
+      } catch {
+        // Silent background check: ignore transient/offline errors
+      } finally {
+        syncInFlightRef.current = false;
+        setQuickSyncing(false);
+      }
+    },
+    [refreshDataSilently, showSyncToast],
   );
 
   useEffect(() => {
@@ -373,6 +498,17 @@ export function App() {
           }
         : prev,
     );
+    if (autoSyncEnabledRef.current) {
+      syncDirtyRef.current = true;
+      setSyncPending(true);
+      if (pushDebounceTimerRef.current !== null) {
+        window.clearTimeout(pushDebounceTimerRef.current);
+      }
+      pushDebounceTimerRef.current = window.setTimeout(() => {
+        pushDebounceTimerRef.current = null;
+        void runAutoSync('dirty_debounce');
+      }, 20_000);
+    }
     // Refresh summary counters asynchronously without interrupting practice
     if (activeBankId) {
       void fetchBankDetail(activeBankId).then((detail) => {
@@ -396,6 +532,75 @@ export function App() {
   const syncReady = Boolean(
     settings.sync?.code?.trim() && (IS_STATIC_MODE || settings.sync?.serverUrl?.trim()),
   );
+  const autoSyncEnabled = syncReady && (settings.sync?.autoSync ?? true);
+
+  settingsRef.current = settings;
+  tabRef.current = tab;
+  activeBankIdRef.current = activeBankId;
+  autoSyncEnabledRef.current = autoSyncEnabled;
+
+  useEffect(() => {
+    if (loading || !autoSyncEnabled || initialAutoSyncDoneRef.current) return;
+    initialAutoSyncDoneRef.current = true;
+    void runAutoSync('init');
+  }, [loading, autoSyncEnabled, runAutoSync]);
+
+  useEffect(() => {
+    if (!autoSyncEnabled) return;
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void runAutoSync('focus');
+      } else if (document.visibilityState === 'hidden' && syncDirtyRef.current) {
+        void runAutoSync('hide');
+      }
+    };
+    const handleFocus = () => {
+      void runAutoSync('focus');
+    };
+    const handleOnline = () => {
+      void runAutoSync('online');
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [autoSyncEnabled, runAutoSync]);
+
+  useEffect(() => {
+    if (prevTabRef.current === 'practice' && tab !== 'practice' && syncDirtyRef.current) {
+      void runAutoSync('leave_practice');
+    }
+    prevTabRef.current = tab;
+  }, [tab, runAutoSync]);
+
+  useEffect(() => {
+    if (!autoSyncEnabled) return;
+    const timer = window.setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        tabRef.current !== 'practice' &&
+        !syncDirtyRef.current
+      ) {
+        void runAutoSync('poll');
+      }
+    }, 90_000);
+    return () => window.clearInterval(timer);
+  }, [autoSyncEnabled, runAutoSync]);
+
+  useEffect(() => {
+    return () => {
+      if (pushDebounceTimerRef.current !== null) {
+        window.clearTimeout(pushDebounceTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!IS_STATIC_MODE) return;
@@ -500,6 +705,8 @@ export function App() {
         syncReady={syncReady}
         syncing={quickSyncing}
         syncSuccess={quickSyncSuccess}
+        syncPending={syncPending}
+        autoSyncEnabled={autoSyncEnabled}
         onSelectBank={handleSelectBank}
         onChangeTab={handleChangeTab}
         onOpenImport={() =>

@@ -46,6 +46,7 @@ import {
 } from '../update';
 import { applyPwaUpdate } from '../pwaUpdate';
 import { QrCodeSvg } from './QrCodeSvg';
+import { SyncGuideCard } from './SyncGuideCard';
 
 interface SettingsModalProps {
   open: boolean;
@@ -104,6 +105,7 @@ export function SettingsModal({
   const [syncCode, setSyncCode] = useState(settings.sync?.code ?? '');
   const [syncServerUrl, setSyncServerUrl] = useState(settings.sync?.serverUrl ?? '');
   const [lastSyncedAt, setLastSyncedAt] = useState(settings.sync?.lastSyncedAt ?? '');
+  const [autoSync, setAutoSync] = useState(settings.sync?.autoSync ?? true);
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [showQr, setShowQr] = useState(false);
@@ -141,6 +143,7 @@ export function SettingsModal({
       setSyncCode(settings.sync?.code ?? '');
       setSyncServerUrl(settings.sync?.serverUrl ?? '');
       setLastSyncedAt(settings.sync?.lastSyncedAt ?? '');
+      setAutoSync(settings.sync?.autoSync ?? true);
       setUpdateAutoCheck(settings.update?.autoCheck ?? DEFAULT_UPDATE_SETTINGS.autoCheck);
       setUpdateSource(settings.update?.source ?? DEFAULT_UPDATE_SETTINGS.source);
       setUpdateCustomProxyUrl(settings.update?.customProxyUrl ?? '');
@@ -188,6 +191,7 @@ export function SettingsModal({
         sync: {
           code: syncCode.trim(),
           serverUrl: syncServerUrl.trim(),
+          autoSync,
           ...(lastSyncedAt ? { lastSyncedAt } : {}),
         },
         update: {
@@ -291,7 +295,32 @@ export function SettingsModal({
     }
   }
 
-  function handleGenerateCode(force = false) {
+  async function persistSyncDraft(opts: {
+    code: string;
+    serverUrl: string;
+    autoSync: boolean;
+    clearLastSynced?: boolean;
+  }): Promise<AppSettings> {
+    const updated = await updateSettingsApi({
+      sync: {
+        code: opts.code.trim(),
+        serverUrl: opts.serverUrl.trim(),
+        autoSync: opts.autoSync,
+        ...(opts.clearLastSynced
+          ? { lastSyncedAt: '' }
+          : lastSyncedAt
+            ? { lastSyncedAt }
+            : {}),
+      },
+    });
+    if (opts.clearLastSynced) {
+      setLastSyncedAt('');
+    }
+    onSaved(updated);
+    return updated;
+  }
+
+  async function handleGenerateCode(force = false) {
     if (syncCode.trim() && !force) {
       setConfirmRegenerate(true);
       return;
@@ -302,6 +331,63 @@ export function SettingsModal({
     setConfirmClearCloud(false);
     setSyncNotice(null);
     setShowQr(true);
+    try {
+      await persistSyncDraft({
+        code: next,
+        serverUrl: syncServerUrl,
+        autoSync,
+        clearLastSynced: true,
+      });
+      setSyncNotice({
+        ok: true,
+        text: '已生成并自动保存新同步码，扫码配对后直接关闭窗口也不会丢失。',
+      });
+    } catch (err: unknown) {
+      setSyncNotice({
+        ok: false,
+        text: err instanceof Error ? `新同步码自动保存失败：${err.message}` : '新同步码自动保存失败，请点击底部「保存设置」。',
+      });
+    }
+  }
+
+  async function handleToggleQr() {
+    const nextOpen = !showQr;
+    setShowQr(nextOpen);
+    if (!nextOpen || !isSyncCodeValid) return;
+
+    const draftChanged =
+      syncCode.trim() !== (settings.sync?.code ?? '').trim() ||
+      syncServerUrl.trim() !== (settings.sync?.serverUrl ?? '').trim() ||
+      autoSync !== (settings.sync?.autoSync ?? true);
+
+    if (draftChanged) {
+      try {
+        await persistSyncDraft({
+          code: syncCode,
+          serverUrl: syncServerUrl,
+          autoSync,
+          clearLastSynced: syncCode.trim() !== (settings.sync?.code ?? '').trim(),
+        });
+      } catch {
+        // Silent fallback: user can still click Save Settings
+      }
+    }
+  }
+
+  async function handleToggleAutoSync() {
+    const nextAuto = !autoSync;
+    setAutoSync(nextAuto);
+    if (isSyncCodeValid && (IS_STATIC_MODE || syncServerUrl.trim())) {
+      try {
+        await persistSyncDraft({
+          code: syncCode,
+          serverUrl: syncServerUrl,
+          autoSync: nextAuto,
+        });
+      } catch {
+        // Will still be saved on handleSave / handleCloudSync
+      }
+    }
   }
 
   async function handleCopyText(text: string, target: 'code' | 'link') {
@@ -328,6 +414,7 @@ export function SettingsModal({
       const result = await runCloudSync({
         code: syncCode,
         serverUrl: syncServerUrl,
+        autoSync,
       });
       setSyncCode(result.settings.sync?.code ?? syncCode);
       setSyncServerUrl(result.settings.sync?.serverUrl ?? syncServerUrl);
@@ -668,7 +755,7 @@ export function SettingsModal({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleGenerateCode(true)}
+                        onClick={() => void handleGenerateCode(true)}
                         className="rounded bg-indigo-600 px-1.5 py-0.5 font-medium text-white"
                       >
                         确认生成
@@ -677,7 +764,7 @@ export function SettingsModal({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => handleGenerateCode(false)}
+                      onClick={() => void handleGenerateCode(false)}
                       className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700"
                     >
                       生成新同步码
@@ -733,7 +820,7 @@ export function SettingsModal({
                 {isSyncCodeValid && (
                   <button
                     type="button"
-                    onClick={() => setShowQr((v) => !v)}
+                    onClick={() => void handleToggleQr()}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <QrCode className="h-3.5 w-3.5 text-indigo-600" />
@@ -801,6 +888,31 @@ export function SettingsModal({
                 </div>
               )}
 
+              {/* Lightweight Auto-Sync Toggle */}
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/70 bg-white/80 px-3 py-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-700">轻量自动同步</div>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                    做题约 20 秒后自动上传，打开或切回页面自动检查云端新进度（无改动零写入，极省额度）。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoSync}
+                  onClick={() => void handleToggleAutoSync()}
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                    autoSync ? 'bg-indigo-600' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                      autoSync ? 'translate-x-[18px]' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
               {syncNotice && (
                 <div
                   className={`flex items-start gap-1.5 rounded-lg px-2.5 py-2 text-[11px] ${
@@ -817,6 +929,8 @@ export function SettingsModal({
                   <span>{syncNotice.text}</span>
                 </div>
               )}
+
+              <SyncGuideCard />
             </div>
           </section>
 

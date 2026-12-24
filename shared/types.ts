@@ -78,6 +78,7 @@ export interface SyncSettings {
   code: string;
   serverUrl: string;
   lastSyncedAt?: string;
+  autoSync?: boolean;
 }
 
 export type UpdateSource = 'worker' | 'github' | 'mirror';

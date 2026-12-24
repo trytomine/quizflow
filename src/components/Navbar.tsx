@@ -24,6 +24,8 @@ interface NavbarProps {
   syncReady?: boolean;
   syncing?: boolean;
   syncSuccess?: boolean;
+  syncPending?: boolean;
+  autoSyncEnabled?: boolean;
   onSelectBank: (bankId: string) => void;
   onChangeTab: (tab: NavTab) => void;
   onOpenImport: () => void;
@@ -41,6 +43,8 @@ export function Navbar({
   syncReady = false,
   syncing = false,
   syncSuccess = false,
+  syncPending = false,
+  autoSyncEnabled = false,
   onSelectBank,
   onChangeTab,
   onOpenImport,
@@ -184,8 +188,16 @@ export function Navbar({
               type="button"
               disabled={syncing}
               onClick={onQuickSync}
-              title={syncing ? '正在云端同步...' : '一键云端同步进度'}
-              className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors disabled:opacity-60 ${
+              title={
+                syncing
+                  ? '正在云端同步...'
+                  : syncPending
+                    ? '有未上传的本地进度，将自动同步（点击立即同步）'
+                    : autoSyncEnabled
+                      ? '一键云端同步（已开启轻量自动同步）'
+                      : '一键云端同步进度'
+              }
+              className={`relative flex h-8 w-8 items-center justify-center rounded-full transition-colors disabled:opacity-60 ${
                 syncSuccess
                   ? 'bg-emerald-50 text-emerald-600'
                   : 'text-slate-500 hover:bg-slate-100 hover:text-indigo-600'
@@ -195,6 +207,9 @@ export function Navbar({
                 <Check className="h-4 w-4" />
               ) : (
                 <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin text-indigo-600' : ''}`} />
+              )}
+              {syncPending && !syncing && !syncSuccess && (
+                <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-indigo-500 ring-2 ring-white" />
               )}
             </button>
           )}
