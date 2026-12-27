@@ -3,6 +3,8 @@ import {
   ArrowRight,
   CheckCircle2,
   Flame,
+  FolderPlus,
+  Plus,
   Shuffle,
   Stethoscope,
 } from 'lucide-react';
@@ -17,6 +19,8 @@ interface HomeViewProps {
     types?: QuestionType[];
   }) => void;
   onOpenDiagnosis: () => void;
+  onOpenCreateQuestion?: () => void;
+  onOpenImport?: () => void;
 }
 
 const TYPE_LABELS: Record<QuestionType, string> = {
@@ -34,7 +38,13 @@ const COUNT_OPTIONS = [
   { label: '全部', value: 0 },
 ];
 
-export function HomeView({ summary, onStartPractice, onOpenDiagnosis }: HomeViewProps) {
+export function HomeView({
+  summary,
+  onStartPractice,
+  onOpenDiagnosis,
+  onOpenCreateQuestion,
+  onOpenImport,
+}: HomeViewProps) {
   const [drawCount, setDrawCount] = useState<number>(20);
   const [drawMode, setDrawMode] = useState<'random' | 'unseen' | 'marked'>('random');
   const [selectedType, setSelectedType] = useState<QuestionType | 'all'>('all');
@@ -103,6 +113,39 @@ export function HomeView({ summary, onStartPractice, onOpenDiagnosis }: HomeView
           />
         </div>
       </section>
+
+      {summary.total === 0 && (onOpenCreateQuestion || onOpenImport) && (
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200/80 bg-indigo-50/50 px-5 py-4">
+          <div>
+            <div className="text-sm font-semibold text-slate-900">当前题库还没有题目</div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              可以直接手动录入题目，或从 Word / PDF / JSON / 分享包批量导入。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenCreateQuestion && (
+              <button
+                type="button"
+                onClick={onOpenCreateQuestion}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>手动新建题目</span>
+              </button>
+            )}
+            {onOpenImport && (
+              <button
+                type="button"
+                onClick={onOpenImport}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-white px-3.5 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                <span>导入题目</span>
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Hero Action Cards */}
       <section className="grid gap-4 md:grid-cols-2">

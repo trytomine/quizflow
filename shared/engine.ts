@@ -53,6 +53,34 @@ export const DEFAULT_SETTINGS: AppSettings = {
   update: { ...DEFAULT_UPDATE_SETTINGS },
 };
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuidLike(id: string): boolean {
+  return UUID_RE.test(id.trim());
+}
+
+export function generateBankId(): string {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    cryptoObj.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex: string[] = [];
+  for (let i = 0; i < 16; i += 1) {
+    hex.push(bytes[i].toString(16).padStart(2, '0'));
+  }
+  return `${hex.slice(0, 4).join('')}-${hex.slice(4, 6).join('')}-${hex.slice(6, 8).join('')}-${hex.slice(8, 10).join('')}-${hex.slice(10, 16).join('')}`;
+}
+
 export function sanitizeBankId(bankId: string): string {
   const clean = bankId.trim();
   if (!/^[a-zA-Z0-9_-]+$/.test(clean)) {
@@ -280,7 +308,8 @@ export function validateQuestionItem(raw: unknown, idx: number, bankId: string):
     throw new Error(`Question at index ${idx} must be an object.`);
   }
   const q = raw as Record<string, unknown>;
-  const qid = String(q.id ?? `${bankId}-${String(idx + 1).padStart(3, '0')}`).trim();
+  const defaultPrefix = isUuidLike(bankId) ? 'q' : bankId;
+  const qid = String(q.id ?? `${defaultPrefix}-${String(idx + 1).padStart(3, '0')}`).trim();
   if (!qid) {
     throw new Error(`Question at index ${idx} is missing an "id".`);
   }
@@ -419,13 +448,14 @@ export function validateBank(input: unknown): QuestionBank {
     throw new Error('Bank payload must be a JSON object.');
   }
   const obj = input as Record<string, unknown>;
-  const id = sanitizeBankId(String(obj.id ?? ''));
+  const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const id = rawId ? sanitizeBankId(rawId) : generateBankId();
   const title = String(obj.title ?? '').trim();
   if (!title) {
     throw new Error('Bank "title" is required.');
   }
-  if (!Array.isArray(obj.questions) || obj.questions.length === 0) {
-    throw new Error('Bank "questions" must be a non-empty array.');
+  if (!Array.isArray(obj.questions)) {
+    throw new Error('Bank "questions" must be an array.');
   }
 
   const questions = validateQuestionList(obj.questions, id);
@@ -439,6 +469,70 @@ export function validateBank(input: unknown): QuestionBank {
     createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : now,
     updatedAt: now,
     questions,
+  };
+}
+
+export function createEmptyBankObject(
+  input: { title: string; description?: string; id?: string },
+  nowIso = new Date().toISOString(),
+): QuestionBank {
+  const title = String(input.title ?? '').trim();
+  if (!title) {
+    throw new Error('请填写题库名称。');
+  }
+  const rawId = typeof input.id === 'string' ? input.id.trim() : '';
+  const id = rawId ? sanitizeBankId(rawId) : generateBankId();
+  const description =
+    typeof input.description === 'string' && input.description.trim()
+      ? input.description.trim()
+      : undefined;
+  return {
+    id,
+    title,
+    ...(description ? { description } : {}),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    questions: [],
+  };
+}
+
+export function appendSingleQuestionToBank(
+  bank: QuestionBank,
+  rawQuestion: Record<string, unknown>,
+  nowIso = new Date().toISOString(),
+): { bank: QuestionBank; question: Question } {
+  const seenIds = new Set(bank.questions.map((q) => q.id));
+  const nextNumber =
+    bank.questions.reduce((acc, q) => Math.max(acc, q.number ?? 0), bank.questions.length) + 1;
+
+  const explicitId = typeof rawQuestion.id === 'string' ? rawQuestion.id.trim() : '';
+  let candidateId = explicitId || `q-${String(nextNumber).padStart(3, '0')}`;
+  if (seenIds.has(candidateId)) {
+    let suffix = 2;
+    while (seenIds.has(`${candidateId}-${suffix}`)) suffix += 1;
+    candidateId = `${candidateId}-${suffix}`;
+  }
+
+  const validated = validateQuestionItem(
+    {
+      ...rawQuestion,
+      id: candidateId,
+      number:
+        typeof rawQuestion.number === 'number' && Number.isFinite(rawQuestion.number)
+          ? rawQuestion.number
+          : nextNumber,
+    },
+    bank.questions.length,
+    bank.id,
+  );
+
+  return {
+    bank: {
+      ...bank,
+      updatedAt: nowIso,
+      questions: [...bank.questions, validated],
+    },
+    question: validated,
   };
 }
 

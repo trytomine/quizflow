@@ -39,6 +39,7 @@ import type {
   QuestionType,
   SplitStrategy,
 } from '../../shared/types';
+import { generateBankId } from '../../shared/engine';
 import { parseJsonWithLatexRepair } from '../../shared/json-repair';
 import {
   IS_STATIC_MODE,
@@ -144,15 +145,6 @@ function blobToDataUrl(blob: Blob): Promise<string> {
     reader.onerror = () => reject(new Error('读取图片失败'));
     reader.readAsDataURL(blob);
   });
-}
-
-function slugifyBankId(raw: string): string {
-  const ascii = raw
-    .replace(/\.(?:docx?|pdf|png|jpe?g|webp|bmp|gif)$/i, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return ascii || `bank-${Date.now().toString(36)}`;
 }
 
 function isImageUploadFile(file: File): boolean {
@@ -457,7 +449,6 @@ export function ImportModal({
 
   // Commit metadata (Word tab)
   const [bankTitle, setBankTitle] = useState('');
-  const [bankId, setBankId] = useState('');
   const [committing, setCommitting] = useState(false);
 
   // JSON tab state (multi-batch + undo + preview)
@@ -469,7 +460,6 @@ export function ImportModal({
   const [jsonBatchSize, setJsonBatchSize] = useState<number>(50);
   const [jsonPartCount, setJsonPartCount] = useState<number>(2);
   const [jsonBankTitle, setJsonBankTitle] = useState('');
-  const [jsonBankId, setJsonBankId] = useState('');
   const [jsonShowPreview, setJsonShowPreview] = useState(false);
   const [copiedGeneralPrompt, setCopiedGeneralPrompt] = useState(false);
   const [copiedJsonContinue, setCopiedJsonContinue] = useState(false);
@@ -756,7 +746,6 @@ export function ImportModal({
     setWordToast(null);
     setReviewFilter('all');
     setBankTitle('');
-    setBankId('');
     setShowTextChunks(false);
     setShowUnusedTray(false);
     setCopiedAnnotatedPrompt(false);
@@ -790,7 +779,6 @@ export function ImportModal({
     setJsonBatches([]);
     setJsonUndoStack([]);
     setJsonBankTitle('');
-    setJsonBankId('');
     setJsonShowPreview(false);
     setJsonToast(null);
     setError(null);
@@ -998,7 +986,6 @@ export function ImportModal({
       }
       const defaultTitle = deriveDefaultBankTitle(list);
       setBankTitle(defaultTitle);
-      setBankId(slugifyBankId(defaultTitle));
       setDocxStage('handoff');
     } catch (err: unknown) {
       if (
@@ -1444,7 +1431,7 @@ export function ImportModal({
       const res = await analyzeImportSessionQuestionsApi(
         session.sessionId,
         combinedRaw,
-        bankId || opts?.suggestedId,
+        importMode === 'append' && targetBankId ? targetBankId : 'q',
       );
 
       // Slice enriched questions back into exact batch boundaries
@@ -1483,7 +1470,6 @@ export function ImportModal({
       setSessionParagraphs(res.paragraphs);
       setSessionImages(res.sessionImages);
       if (opts?.suggestedTitle && !bankTitle) setBankTitle(opts.suggestedTitle);
-      if (opts?.suggestedId && !bankId) setBankId(slugifyBankId(opts.suggestedId));
       return rebuilt;
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : '解析校验失败');
@@ -1657,16 +1643,17 @@ export function ImportModal({
       setError('当前没有可导入的题目');
       return;
     }
-    const targetId = importMode === 'append' ? targetBankId : slugifyBankId(bankId || bankTitle);
+    if (importMode === 'append' && !targetBankId) {
+      setError('请选择要追加的目标题库');
+      return;
+    }
+    const targetId = importMode === 'append' ? targetBankId : generateBankId();
     const targetTitle =
       importMode === 'append'
         ? existingBanks.find((b) => b.id === targetId)?.title || bankTitle || targetId
-        : bankTitle.trim() || targetId;
-
-    if (!targetId) {
-      setError('请填写题库 ID 或选择要追加的目标题库');
-      return;
-    }
+        : bankTitle.trim() ||
+          session?.fileName.replace(/\.(?:docx?|pdf|png|jpe?g|webp|bmp|gif)$/i, '') ||
+          '未命名题库';
 
     setCommitting(true);
     setError(null);
@@ -1701,7 +1688,6 @@ export function ImportModal({
     if (jsonBatches.length === 0) {
       const base = file.name.replace(/\.json$/i, '');
       setJsonBankTitle(base);
-      setJsonBankId(slugifyBankId(base));
     }
     e.target.value = '';
   }
@@ -1712,7 +1698,6 @@ export function ImportModal({
     setError(null);
     if (jsonBatches.length === 0) {
       setJsonBankTitle('');
-      setJsonBankId('');
     }
   }
 
@@ -1774,7 +1759,10 @@ export function ImportModal({
         return [];
       }
 
-      const res = await validateImportQuestionsApi(combinedRaw, jsonBankId || opts?.suggestedId);
+      const res = await validateImportQuestionsApi(
+        combinedRaw,
+        importMode === 'append' && targetBankId ? targetBankId : 'q',
+      );
       let cursor = 0;
       const rebuilt: StagedBatch[] = [];
       for (const b of nextBatches) {
@@ -1805,7 +1793,6 @@ export function ImportModal({
 
       setJsonBatches(rebuilt);
       if (opts?.suggestedTitle && !jsonBankTitle) setJsonBankTitle(opts.suggestedTitle);
-      if (opts?.suggestedId && !jsonBankId) setJsonBankId(slugifyBankId(opts.suggestedId));
       return rebuilt;
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'JSON 校验失败');
@@ -1894,19 +1881,15 @@ export function ImportModal({
 
     // Multi-batch staged commit path
     if (jsonBatches.length > 0) {
-      const targetId =
-        importMode === 'append'
-          ? targetBankId
-          : slugifyBankId(jsonBankId || jsonBankTitle || `bank-${Date.now().toString(36)}`);
+      if (importMode === 'append' && !targetBankId) {
+        setError('请选择要追加的目标题库');
+        return;
+      }
+      const targetId = importMode === 'append' ? targetBankId : generateBankId();
       const targetTitle =
         importMode === 'append'
           ? activeTargetBank?.title || jsonBankTitle || targetId
-          : jsonBankTitle.trim() || targetId;
-
-      if (!targetId) {
-        setError('请填写题库名称/ID 或选择要追加的目标题库');
-        return;
-      }
+          : jsonBankTitle.trim() || '未命名题库';
 
       setSubmittingJson(true);
       try {
@@ -1939,14 +1922,13 @@ export function ImportModal({
     setSubmittingJson(true);
     try {
       const parsed = parseJsonPayload(jsonText);
-      const id =
-        importMode === 'append'
-          ? targetBankId
-          : parsed.id || slugifyBankId(parsed.title || `bank-${Date.now().toString(36)}`);
+      const id = importMode === 'append' ? targetBankId : generateBankId();
       const title =
         importMode === 'append'
           ? activeTargetBank?.title || parsed.title || id
-          : parsed.title || id;
+          : parsed.title?.trim() ||
+            loadedJsonFile?.name.replace(/\.json$/i, '') ||
+            '未命名题库';
       const saved = await importBankJson({
         id,
         title,
@@ -3945,27 +3927,20 @@ export function ImportModal({
               {/* Commit Form */}
               <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
                 {importMode === 'replace' ? (
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-slate-500">题库名称</label>
-                      <input
-                        type="text"
-                        value={bankTitle}
-                        onChange={(e) => setBankTitle(e.target.value)}
-                        placeholder="如：高数期中复习题库"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
-                      />
+                  <div>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-medium text-slate-500">题库名称</label>
+                      <span className="text-[10px] text-slate-400">
+                        保存时自动分配全局唯一 UUID，不会与已有题库冲突
+                      </span>
                     </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-slate-500">题库 ID（字母/数字/-）</label>
-                      <input
-                        type="text"
-                        value={bankId}
-                        onChange={(e) => setBankId(e.target.value)}
-                        placeholder="如：calculus-midterm"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400"
-                      />
-                    </div>
+                    <input
+                      type="text"
+                      value={bankTitle}
+                      onChange={(e) => setBankTitle(e.target.value)}
+                      placeholder="如：高数期中复习题库"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
+                    />
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
@@ -4394,28 +4369,19 @@ export function ImportModal({
               {/* Commit Metadata (when creating a new bank with staged batches) or Append Summary */}
               {importMode === 'replace' && jsonBatches.length > 0 && (
                 <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-slate-500">题库名称</label>
-                      <input
-                        type="text"
-                        value={jsonBankTitle}
-                        onChange={(e) => setJsonBankTitle(e.target.value)}
-                        placeholder="如：课程复习题库"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-slate-500">题库 ID（字母/数字/-）</label>
-                      <input
-                        type="text"
-                        value={jsonBankId}
-                        onChange={(e) => setJsonBankId(e.target.value)}
-                        placeholder="自动生成或自定义"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400"
-                      />
-                    </div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-medium text-slate-500">题库名称</label>
+                    <span className="text-[10px] text-slate-400">
+                      保存时自动分配全局唯一 UUID，不会与已有题库冲突
+                    </span>
                   </div>
+                  <input
+                    type="text"
+                    value={jsonBankTitle}
+                    onChange={(e) => setJsonBankTitle(e.target.value)}
+                    placeholder="如：课程复习题库"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
+                  />
                 </div>
               )}
 

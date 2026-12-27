@@ -7,11 +7,14 @@ import {
   appendBankSourceIndex,
   backfillBankAnswers,
   computeBankStats,
+  createBank,
+  createQuestion,
   deleteBank,
   deleteQuestion,
   drawQuestions,
   exportProgressSnapshot,
   findBankAssetPath,
+  generateBankId,
   getBank,
   getBankAssetsDir,
   getBankSourceIndex,
@@ -839,7 +842,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     if (method === 'POST' && pathname === '/api/import/commit') {
       const body = await readJsonBody<{
-        id: string;
+        id?: string;
         title?: string;
         description?: string;
         mode?: 'replace' | 'append';
@@ -847,8 +850,13 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         questions: unknown[];
       }>(req);
 
-      const safeId = sanitizeBankId(body.id);
       const mode = body.mode === 'append' ? 'append' : 'replace';
+      const safeId =
+        mode === 'append'
+          ? sanitizeBankId(body.id ?? '')
+          : body.id && body.id.trim()
+            ? sanitizeBankId(body.id)
+            : generateBankId();
       let title = typeof body.title === 'string' ? body.title.trim() : '';
       if (mode === 'append' && !title) {
         const existing = await getBank(safeId);
@@ -890,6 +898,18 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     if (method === 'GET' && pathname === '/api/banks') {
       const banks = await listBanks();
       sendJson(res, 200, { banks });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/banks') {
+      const body = await readJsonBody<{ title?: string; description?: string }>(req);
+      const bank = await createBank({
+        title: String(body.title ?? ''),
+        description: typeof body.description === 'string' ? body.description : undefined,
+      });
+      const progress = await getProgress(bank.id);
+      const summary = computeBankStats(bank, progress);
+      sendJson(res, 201, { bank, summary });
       return true;
     }
 
@@ -1084,6 +1104,15 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const questionId = decodeURIComponent(sourceCtxMatch[2]);
       const ctx = await getQuestionSourceContext(bankId, questionId);
       sendJson(res, 200, ctx);
+      return true;
+    }
+
+    const qCreateMatch = pathname.match(/^\/api\/banks\/([^/]+)\/questions$/);
+    if (qCreateMatch && method === 'POST') {
+      const bankId = decodeURIComponent(qCreateMatch[1]);
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const { question, summary } = await createQuestion(bankId, body);
+      sendJson(res, 201, { question, summary });
       return true;
     }
 

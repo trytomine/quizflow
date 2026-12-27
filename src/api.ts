@@ -78,6 +78,17 @@ export async function fetchBankDetail(bankId: string): Promise<{
   return requestJson(`/api/banks/${encodeURIComponent(bankId)}`);
 }
 
+export async function createBankApi(payload: {
+  title: string;
+  description?: string;
+}): Promise<{ bank: QuestionBank; summary: BankSummary }> {
+  if (IS_STATIC_MODE) return localBackend.createBankLocal(payload);
+  return requestJson('/api/banks', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function importBankJson(payload: unknown): Promise<QuestionBank> {
   if (IS_STATIC_MODE) return localBackend.importBankJsonLocal(payload);
   const data = await requestJson<{ bank: QuestionBank }>('/api/banks/import', {
@@ -124,6 +135,25 @@ export async function drawBankQuestions(bankId: string, opts: DrawOptions): Prom
     },
   );
   return data.questions;
+}
+
+export type CreateQuestionPayload = Pick<Question, 'type' | 'stem' | 'answer'> &
+  Partial<
+    Pick<
+      Question,
+      'options' | 'answerSource' | 'keyPoints' | 'tags' | 'explanation' | 'source'
+    >
+  >;
+
+export async function createQuestionApi(
+  bankId: string,
+  payload: CreateQuestionPayload,
+): Promise<{ question: Question; summary: BankSummary }> {
+  if (IS_STATIC_MODE) return localBackend.createQuestionLocal(bankId, payload);
+  return requestJson(`/api/banks/${encodeURIComponent(bankId)}/questions`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function updateQuestionApi(
@@ -644,7 +674,7 @@ export async function cleanImportChunkWithAiApi(
 }
 
 export async function commitImportApi(payload: {
-  id: string;
+  id?: string;
   title: string;
   description?: string;
   mode: 'replace' | 'append';

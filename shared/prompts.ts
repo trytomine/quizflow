@@ -189,7 +189,6 @@ function buildSplitRule(opts: CleaningPromptOptions): string {
 
 const SCHEMA_EXAMPLE = JSON.stringify(
   {
-    id: 'my-course-bank',
     title: '课程复习题库',
     description: '可选简介',
     questions: [

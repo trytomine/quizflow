@@ -13,6 +13,7 @@ import {
   FolderPlus,
   ImageIcon,
   Loader2,
+  Plus,
   Search,
   Sparkles,
   Stethoscope,
@@ -43,6 +44,7 @@ interface BankViewProps {
   summary: BankSummary;
   aiConfigured: boolean;
   onProgressChange: (questionId: string, updated: QuestionProgress) => void;
+  onQuestionCreated: (created: Question, summary: BankSummary) => void;
   onQuestionUpdated: (updated: Question, summary: BankSummary) => void;
   onBankReplaced: (bank: QuestionBank, summary: BankSummary) => void;
   onQuestionDeleted: (questionId: string, summary: BankSummary) => void;
@@ -68,6 +70,7 @@ export function BankView({
   summary,
   aiConfigured,
   onProgressChange,
+  onQuestionCreated,
   onQuestionUpdated,
   onBankReplaced,
   onQuestionDeleted,
@@ -82,7 +85,9 @@ export function BankView({
   const [query, setQuery] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [revealedAnswers, setRevealedAnswers] = useState<Record<string, boolean>>({});
-  const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
+  const [editorState, setEditorState] = useState<
+    { mode: 'create' } | { mode: 'edit'; question: Question } | null
+  >(null);
   const [backfillOpen, setBackfillOpen] = useState(false);
   const [confirmDeleteQid, setConfirmDeleteQid] = useState<string | null>(null);
   const [deletingQid, setDeletingQid] = useState<string | null>(null);
@@ -93,6 +98,7 @@ export function BankView({
   useEffect(() => {
     setConfirmDeleteBank(false);
     setConfirmDeleteQid(null);
+    setEditorState(null);
     setChapter('');
     setTypeFilter('');
   }, [bank.id]);
@@ -237,9 +243,10 @@ export function BankView({
 
           <button
             type="button"
+            disabled={summary.total === 0}
             onClick={() => setBackfillOpen(true)}
             title="批量匹配并回填官方标准答案（保留配图与刷题进度）"
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
           >
             <FileCheck2 className="h-3.5 w-3.5 text-emerald-600" />
             <span>回填答案</span>
@@ -265,12 +272,22 @@ export function BankView({
 
           <button
             type="button"
-            onClick={onOpenImport}
-            title="向当前题库追加新题目（支持 Word / JSON / 分享包）"
+            onClick={() => setEditorState({ mode: 'create' })}
+            title="手动创建一道新题目"
             className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
           >
+            <Plus className="h-3.5 w-3.5" />
+            <span>新建题目</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenImport}
+            title="从 Word / PDF / JSON / 分享包批量导入题目到当前题库"
+            className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100/70"
+          >
             <FolderPlus className="h-3.5 w-3.5" />
-            <span>追加题目</span>
+            <span>追加导入</span>
           </button>
 
           <button
@@ -317,7 +334,32 @@ export function BankView({
 
       {/* Question List */}
       <div className="space-y-2">
-        {filtered.length === 0 ? (
+        {summary.total === 0 ? (
+          <div className="flex flex-col items-center rounded-2xl border border-slate-200/80 bg-white px-6 py-14 text-center">
+            <p className="text-sm font-semibold text-slate-800">当前题库还是空的</p>
+            <p className="mt-1.5 text-xs text-slate-400">
+              可以手动逐题录入（支持公式与 Ctrl+V 贴图），也可以从文档批量导入。
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setEditorState({ mode: 'create' })}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>手动新建题目</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenImport}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-indigo-500" />
+                <span>批量导入题目</span>
+              </button>
+            </div>
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="rounded-2xl border border-slate-200/80 bg-white py-14 text-center text-xs text-slate-400">
             没有匹配的题目
           </div>
@@ -399,7 +441,7 @@ export function BankView({
                       <RichContent
                         text={q.stem}
                         imageUrlResolver={imageResolver}
-                        onTodoClick={() => setEditingQuestion(q)}
+                        onTodoClick={() => setEditorState({ mode: 'edit', question: q })}
                       />
                     </div>
 
@@ -491,7 +533,7 @@ export function BankView({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => setEditingQuestion(q)}
+                          onClick={() => setEditorState({ mode: 'edit', question: q })}
                           className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50 hover:text-indigo-700"
                         >
                           <Compass className="h-3 w-3" />
@@ -583,16 +625,24 @@ export function BankView({
       />
 
       <QuestionEditorModal
-        open={Boolean(editingQuestion)}
+        open={Boolean(editorState)}
+        mode={editorState?.mode ?? 'edit'}
         bankId={bank.id}
-        question={editingQuestion}
-        onClose={() => setEditingQuestion(null)}
-        onSaved={(updated, updatedSummary) => {
-          onQuestionUpdated(updated, updatedSummary);
-          setEditingQuestion(null);
+        question={editorState?.mode === 'edit' ? editorState.question : null}
+        onClose={() => setEditorState(null)}
+        onSaved={(saved, updatedSummary, opts) => {
+          if (editorState?.mode === 'create') {
+            onQuestionCreated(saved, updatedSummary);
+            if (!opts?.keepOpen) {
+              setEditorState(null);
+            }
+          } else {
+            onQuestionUpdated(saved, updatedSummary);
+            setEditorState(null);
+          }
         }}
         onDeleted={(qid, updatedSummary) => {
-          setEditingQuestion(null);
+          setEditorState(null);
           onQuestionDeleted(qid, updatedSummary);
         }}
       />

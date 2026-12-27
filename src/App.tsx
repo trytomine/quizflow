@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
+  BookPlus,
   CheckCircle2,
   FolderPlus,
   Loader2,
@@ -42,8 +43,10 @@ import { MobileBottomNav, Navbar, type NavTab } from './components/Navbar';
 import { HomeView } from './components/HomeView';
 import { PracticeView, type PracticeSession } from './components/PracticeView';
 import { BankView } from './components/BankView';
+import { CreateBankModal } from './components/CreateBankModal';
 import { DiagnosisModal } from './components/DiagnosisModal';
 import { ImportModal } from './components/ImportModal';
+import { QuestionEditorModal } from './components/QuestionEditorModal';
 import { SettingsModal } from './components/SettingsModal';
 
 const LAST_BANK_STORAGE_KEY = 'quizflow:lastBankId';
@@ -93,6 +96,8 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [createBankOpen, setCreateBankOpen] = useState(false);
+  const [quickCreateQuestionOpen, setQuickCreateQuestionOpen] = useState(false);
   const [importLaunch, setImportLaunch] = useState<{
     open: boolean;
     mode: 'replace' | 'append';
@@ -417,6 +422,41 @@ export function App() {
     });
   }
 
+  function handleBankCreated(createdBank: QuestionBank, createdSummary: BankSummary) {
+    setBanks((prev) =>
+      [...prev.filter((b) => b.id !== createdSummary.id), createdSummary].sort((a, b) =>
+        a.title.localeCompare(b.title, 'zh-CN'),
+      ),
+    );
+    setActiveBankId(createdBank.id);
+    persistLastBank(createdBank.id);
+    setBank(createdBank);
+    setSummary(createdSummary);
+    setProgress({
+      bankId: createdBank.id,
+      updatedAt: createdBank.updatedAt,
+      records: {},
+    });
+    setSession(null);
+    setTab('bank');
+  }
+
+  function handleQuestionCreated(created: Question, updatedSummary: BankSummary) {
+    setBank((prev) =>
+      prev
+        ? {
+            ...prev,
+            updatedAt: updatedSummary.updatedAt,
+            questions: prev.questions.some((q) => q.id === created.id)
+              ? prev.questions.map((q) => (q.id === created.id ? created : q))
+              : [...prev.questions, created],
+          }
+        : prev,
+    );
+    setSummary(updatedSummary);
+    setBanks((prev) => prev.map((b) => (b.id === updatedSummary.id ? updatedSummary : b)));
+  }
+
   function handleQuestionUpdated(updated: Question, updatedSummary: BankSummary) {
     setBank((prev) =>
       prev
@@ -709,6 +749,7 @@ export function App() {
         autoSyncEnabled={autoSyncEnabled}
         onSelectBank={handleSelectBank}
         onChangeTab={handleChangeTab}
+        onOpenCreateBank={() => setCreateBankOpen(true)}
         onOpenImport={() =>
           setImportLaunch({ open: true, mode: 'replace', targetBankId: activeBankId })
         }
@@ -862,14 +903,24 @@ export function App() {
               在电脑版 QuizFlow 的「题库」页点击「导出包」生成 <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px]">.zip</code>，传到手机后导入即可离线刷题（含全部配图与公式）。
             </p>
           )}
-          <button
-            type="button"
-            onClick={() => setImportLaunch({ open: true, mode: 'replace', targetBankId: null })}
-            className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-3 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
-          >
-            <FolderPlus className="h-4 w-4" />
-            <span>{IS_STATIC_MODE ? '导入 .zip 题库包' : '导入第一个题库'}</span>
-          </button>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setImportLaunch({ open: true, mode: 'replace', targetBankId: null })}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-3 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
+            >
+              <FolderPlus className="h-4 w-4" />
+              <span>{IS_STATIC_MODE ? '导入 .zip 题库包' : '导入第一个题库'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCreateBankOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs font-medium text-slate-700 shadow-2xs hover:bg-slate-50"
+            >
+              <BookPlus className="h-4 w-4 text-indigo-600" />
+              <span>新建空白题库</span>
+            </button>
+          </div>
         </div>
       ) : (
         <main className="pb-24 sm:pb-16">
@@ -878,6 +929,10 @@ export function App() {
               summary={summary}
               onStartPractice={handleStartPractice}
               onOpenDiagnosis={() => setDiagnosisOpen(true)}
+              onOpenCreateQuestion={() => setQuickCreateQuestionOpen(true)}
+              onOpenImport={() =>
+                setImportLaunch({ open: true, mode: 'append', targetBankId: bank.id })
+              }
             />
           )}
 
@@ -913,6 +968,7 @@ export function App() {
               summary={summary}
               aiConfigured={aiConfigured}
               onProgressChange={handleProgressChange}
+              onQuestionCreated={handleQuestionCreated}
               onQuestionUpdated={handleQuestionUpdated}
               onBankReplaced={handleBankReplaced}
               onQuestionDeleted={handleQuestionDeleted}
@@ -988,6 +1044,27 @@ export function App() {
             )}
           </div>
         </div>
+      )}
+
+      <CreateBankModal
+        open={createBankOpen}
+        onClose={() => setCreateBankOpen(false)}
+        onCreated={handleBankCreated}
+      />
+
+      {bank && (
+        <QuestionEditorModal
+          open={quickCreateQuestionOpen}
+          mode="create"
+          bankId={bank.id}
+          onClose={() => setQuickCreateQuestionOpen(false)}
+          onSaved={(created, updatedSummary, opts) => {
+            handleQuestionCreated(created, updatedSummary);
+            if (!opts?.keepOpen) {
+              setQuickCreateQuestionOpen(false);
+            }
+          }}
+        />
       )}
 
       <ImportModal
