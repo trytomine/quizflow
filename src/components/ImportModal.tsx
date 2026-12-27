@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronUp,
@@ -37,27 +39,40 @@ import type {
   QuestionType,
   SplitStrategy,
 } from '../../shared/types';
+import { generateBankId } from '../../shared/engine';
 import { parseJsonWithLatexRepair } from '../../shared/json-repair';
 import {
   IS_STATIC_MODE,
   analyzeImportSessionQuestionsApi,
-  attachAnswerFileToSessionApi,
+  appendImportSessionFilesApi,
+  attachAnswerFilesToSessionApi,
   cleanImportChunkWithAiApi,
   commitImportApi,
   deleteImportSessionApi,
   fetchBankDetail,
   fetchCleaningSchemaPromptApi,
+  getAnnotatedBundleZipUrl,
   getPdfSliceDownloadUrl,
   importBankJson,
   importBankZipApi,
   rechunkImportSessionApi,
   removeAnswerFileFromSessionApi,
-  uploadDocxForImportApi,
+  removeAnswerFileItemFromSessionApi,
+  removeImportSessionFileApi,
+  reorderAnswerFilesInSessionApi,
+  reorderImportSessionFilesApi,
+  uploadDocxFilesForImportApi,
   uploadImportSessionImageApi,
-  uploadPdfForImportApi,
+  uploadPdfFilesForImportApi,
   validateImportQuestionsApi,
 } from '../api';
-import { buildPdfBatchPlans, detectPdfChaptersFromBuffer } from '../utils/pdfClient';
+import {
+  buildPdfBatchPlans,
+  detectPdfChaptersFromBuffer,
+  normalizeImageFileForPdf,
+  sortFilesNaturally,
+  type NormalizedUploadFile,
+} from '../utils/pdfClient';
 import { PdfCropModal } from './PdfCropModal';
 import { extractImageTokens, RichContent, stripImageTokens } from './RichContent';
 
@@ -132,13 +147,42 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-function slugifyBankId(raw: string): string {
-  const ascii = raw
-    .replace(/\.(?:docx?|pdf)$/i, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return ascii || `bank-${Date.now().toString(36)}`;
+function isImageUploadFile(file: File): boolean {
+  return /\.(?:png|jpe?g|webp|bmp|gif)$/i.test(file.name) || file.type.startsWith('image/');
+}
+
+function isPdfUploadFile(file: File): boolean {
+  return /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
+}
+
+function isWordUploadFile(file: File): boolean {
+  return /\.docx?$/i.test(file.name);
+}
+
+function chunkFilesByByteBudget(files: File[], maxBytes = 25 * 1024 * 1024): File[][] {
+  const chunks: File[][] = [];
+  let cur: File[] = [];
+  let curBytes = 0;
+  for (const f of files) {
+    if (cur.length > 0 && curBytes + f.size > maxBytes) {
+      chunks.push(cur);
+      cur = [];
+      curBytes = 0;
+    }
+    cur.push(f);
+    curBytes += f.size;
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+function deriveDefaultBankTitle(files: File[]): string {
+  const first = files[0]?.name.replace(/\.(?:docx?|pdf|png|jpe?g|webp|bmp|gif)$/i, '').trim() || '新题库';
+  if (files.length <= 1) return first;
+  const cleaned = first
+    .replace(/\s*第\s*[一二三四五六七八九十百\d]+\s*[次章讲节单元套份篇回课].*$/, '')
+    .trim();
+  return cleaned.length >= 2 ? cleaned : first;
 }
 
 function normalizeStemKey(stem: string): string {
@@ -365,7 +409,8 @@ export function ImportModal({
   const [uploadingIsPdf, setUploadingIsPdf] = useState(false);
   const [session, setSession] = useState<DocxSessionSummary | null>(null);
   const [attachingAnswer, setAttachingAnswer] = useState(false);
-  const [pdfSplitMode, setPdfSplitMode] = useState<'chapters' | 'by_pages' | 'single'>('chapters');
+  const [mutatingFiles, setMutatingFiles] = useState(false);
+  const [pdfSplitMode, setPdfSplitMode] = useState<'files' | 'chapters' | 'by_pages' | 'single'>('chapters');
   const [pdfPagesPerBatch, setPdfPagesPerBatch] = useState<number>(6);
   const [pdfBatchPlans, setPdfBatchPlans] = useState<PdfBatchPlan[]>([]);
   const [copiedPdfBatchIds, setCopiedPdfBatchIds] = useState<Record<string, boolean>>({});
@@ -376,6 +421,7 @@ export function ImportModal({
   } | null>(null);
   const [confirmWordAction, setConfirmWordAction] = useState<'discard' | 'replace' | null>(null);
   const [draggingOverWordCard, setDraggingOverWordCard] = useState(false);
+  const [draggingOverAnswerCard, setDraggingOverAnswerCard] = useState(false);
   const [wordSplitMode, setWordSplitMode] = useState<SplitStrategy>('single');
   const [wordBatchSize, setWordBatchSize] = useState<number>(40);
   const [wordPartCount, setWordPartCount] = useState<number>(2);
@@ -403,7 +449,6 @@ export function ImportModal({
 
   // Commit metadata (Word tab)
   const [bankTitle, setBankTitle] = useState('');
-  const [bankId, setBankId] = useState('');
   const [committing, setCommitting] = useState(false);
 
   // JSON tab state (multi-batch + undo + preview)
@@ -415,7 +460,6 @@ export function ImportModal({
   const [jsonBatchSize, setJsonBatchSize] = useState<number>(50);
   const [jsonPartCount, setJsonPartCount] = useState<number>(2);
   const [jsonBankTitle, setJsonBankTitle] = useState('');
-  const [jsonBankId, setJsonBankId] = useState('');
   const [jsonShowPreview, setJsonShowPreview] = useState(false);
   const [copiedGeneralPrompt, setCopiedGeneralPrompt] = useState(false);
   const [copiedJsonContinue, setCopiedJsonContinue] = useState(false);
@@ -429,7 +473,9 @@ export function ImportModal({
   const [submittingZip, setSubmittingZip] = useState(false);
 
   const docxInputRef = useRef<HTMLInputElement>(null);
+  const addQuestionFilesInputRef = useRef<HTMLInputElement>(null);
   const answerFileInputRef = useRef<HTMLInputElement>(null);
+  const appendAnswerFilesInputRef = useRef<HTMLInputElement>(null);
   const jsonFileRef = useRef<HTMLInputElement>(null);
   const zipFileRef = useRef<HTMLInputElement>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
@@ -565,6 +611,44 @@ export function ImportModal({
     };
   }, [open, importMode, targetBankId]);
 
+  // Listen to Ctrl+V when in handoff stage to quickly attach pasted answer screenshots
+  useEffect(() => {
+    if (
+      !open ||
+      tab !== 'docx' ||
+      docxStage !== 'handoff' ||
+      !session ||
+      uploadingDocx ||
+      attachingAnswer
+    ) {
+      return;
+    }
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageBlobs: Blob[] = [];
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          const blob = item.getAsFile();
+          if (blob) imageBlobs.push(blob);
+        }
+      }
+      if (imageBlobs.length === 0) return;
+      e.preventDefault();
+      const existingCount = session.answerFile?.files?.length ?? (session.answerFile ? 1 : 0);
+      const files = imageBlobs.map(
+        (blob, idx) =>
+          new File([blob], `答案截图_${existingCount + idx + 1}.png`, {
+            type: blob.type || 'image/png',
+          }),
+      );
+      void handleAttachAnswerFiles(files, 'append');
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, tab, docxStage, session, uploadingDocx, attachingAnswer]);
+
   // Listen to Ctrl+V when a question's source/image drawer is open in Stage 3
   useEffect(() => {
     if (!open || tab !== 'docx' || docxStage !== 'review' || !activeDrawerQid || !session) return;
@@ -662,7 +746,6 @@ export function ImportModal({
     setWordToast(null);
     setReviewFilter('all');
     setBankTitle('');
-    setBankId('');
     setShowTextChunks(false);
     setShowUnusedTray(false);
     setCopiedAnnotatedPrompt(false);
@@ -696,7 +779,6 @@ export function ImportModal({
     setJsonBatches([]);
     setJsonUndoStack([]);
     setJsonBankTitle('');
-    setJsonBankId('');
     setJsonShowPreview(false);
     setJsonToast(null);
     setError(null);
@@ -745,26 +827,35 @@ export function ImportModal({
 
   function rebuildPdfPlansFromSession(
     nextSession: DocxSessionSummary,
-    modeOverride?: 'chapters' | 'by_pages' | 'single',
+    modeOverride?: 'files' | 'chapters' | 'by_pages' | 'single',
     pagesPerBatchOverride?: number,
   ) {
     if (nextSession.kind !== 'pdf' || !nextSession.pageCount) {
       setPdfBatchPlans([]);
       return;
     }
+    const qFiles = nextSession.sourceFiles ?? [];
     const qChs = nextSession.chapters ?? [];
+    const aFiles =
+      nextSession.answerFile?.kind === 'pdf' ? nextSession.answerFile.files ?? [] : [];
     const aChs = nextSession.answerFile?.kind === 'pdf' ? nextSession.answerFile.chapters ?? [] : [];
     const aPageCount =
       nextSession.answerFile?.kind === 'pdf' ? nextSession.answerFile.pageCount : undefined;
 
     let resolvedMode = modeOverride;
     if (!resolvedMode) {
-      if (qChs.length >= 2) resolvedMode = 'chapters';
+      if (qFiles.length >= 2) resolvedMode = 'files';
+      else if (qChs.length >= 2) resolvedMode = 'chapters';
       else if (nextSession.pageCount > 8) resolvedMode = 'by_pages';
       else resolvedMode = 'single';
     }
+    if (resolvedMode === 'files' && qFiles.length < 2) {
+      resolvedMode =
+        qChs.length >= 2 ? 'chapters' : nextSession.pageCount > 8 ? 'by_pages' : 'single';
+    }
     if (resolvedMode === 'chapters' && qChs.length < 2) {
-      resolvedMode = nextSession.pageCount > 8 ? 'by_pages' : 'single';
+      resolvedMode =
+        qFiles.length >= 2 ? 'files' : nextSession.pageCount > 8 ? 'by_pages' : 'single';
     }
     const perBatch = pagesPerBatchOverride ?? pdfPagesPerBatch;
     setPdfSplitMode(resolvedMode);
@@ -773,8 +864,10 @@ export function ImportModal({
       buildPdfBatchPlans({
         qPageCount: nextSession.pageCount,
         qChapters: qChs,
+        qSourceFiles: qFiles,
         aPageCount,
         aChapters: aChs,
+        aSourceFiles: aFiles,
         mode: resolvedMode,
         pagesPerBatch: perBatch,
       }),
@@ -782,14 +875,46 @@ export function ImportModal({
     setCopiedPdfBatchIds({});
   }
 
-  async function handleDocxFile(file: File) {
-    const lower = file.name.toLowerCase();
-    const isPdf = lower.endsWith('.pdf');
-    const isWord = lower.endsWith('.docx') || lower.endsWith('.doc');
-    if (!isPdf && !isWord) {
-      setError('请选择 .pdf、.docx 或 .doc 格式的题库文档。');
+  async function preparePdfOrImagePayloads(files: File[]): Promise<NormalizedUploadFile[]> {
+    return Promise.all(
+      files.map(async (file) => {
+        if (isImageUploadFile(file)) {
+          return normalizeImageFileForPdf(file);
+        }
+        const [base64, detected] = await Promise.all([
+          fileToBase64(file),
+          file
+            .arrayBuffer()
+            .then((buf) => detectPdfChaptersFromBuffer(buf))
+            .catch(() => ({ pageCount: 0, chapters: [] })),
+        ]);
+        return {
+          fileName: file.name,
+          base64,
+          ...(detected.chapters.length > 0 ? { chapters: detected.chapters } : {}),
+        };
+      }),
+    );
+  }
+
+  async function handleDocxFiles(rawFiles: FileList | File[]) {
+    const list = sortFilesNaturally(Array.from(rawFiles));
+    if (list.length === 0) return;
+
+    const allWord = list.every((f) => isWordUploadFile(f));
+    const allPdfOrImg = list.every((f) => isPdfUploadFile(f) || isImageUploadFile(f));
+
+    if (!allWord && !allPdfOrImg) {
+      const hasWord = list.some((f) => isWordUploadFile(f));
+      const hasPdfOrImg = list.some((f) => isPdfUploadFile(f) || isImageUploadFile(f));
+      if (hasWord && hasPdfOrImg) {
+        setError('暂不支持在同一批中混选 Word 与 PDF / 图片，请分开导入，或将 Word 另存为 PDF 后一起合并。');
+      } else {
+        setError('请选择 .pdf、.docx、.doc 或题目截图（.png / .jpg / .webp）。');
+      }
       return;
     }
+
     if (uploadAbortRef.current) {
       uploadAbortRef.current.abort();
     }
@@ -800,29 +925,38 @@ export function ImportModal({
 
     setConfirmWordAction(null);
     setError(null);
-    setUploadingIsLegacyDoc(lower.endsWith('.doc'));
-    setUploadingIsPdf(isPdf);
+    setUploadingIsLegacyDoc(allWord && list.some((f) => f.name.toLowerCase().endsWith('.doc')));
+    setUploadingIsPdf(allPdfOrImg);
     setUploadingDocx(true);
+
     try {
-      const [base64, detectedPdf] = await Promise.all([
-        fileToBase64(file),
-        isPdf
-          ? file
-              .arrayBuffer()
-              .then((buf) => detectPdfChaptersFromBuffer(buf))
-              .catch(() => ({ pageCount: 0, chapters: [] }))
-          : Promise.resolve(null),
-      ]);
-      if (seq !== uploadSeqRef.current) return;
+      const chunks = chunkFilesByByteBudget(list);
+      let unpacked: DocxSessionSummary | null = null;
 
-      const unpacked = isPdf
-        ? await uploadPdfForImportApi(file.name, base64, detectedPdf?.chapters, controller.signal)
-        : await uploadDocxForImportApi(file.name, base64, controller.signal);
-
-      if (seq !== uploadSeqRef.current) {
-        if (unpacked?.sessionId) {
-          void deleteImportSessionApi(unpacked.sessionId).catch(() => {});
+      for (let ci = 0; ci < chunks.length; ci += 1) {
+        const chunk = chunks[ci];
+        if (allPdfOrImg) {
+          const payloads = await preparePdfOrImagePayloads(chunk);
+          if (seq !== uploadSeqRef.current) return;
+          unpacked =
+            ci === 0
+              ? await uploadPdfFilesForImportApi(payloads, controller.signal)
+              : await appendImportSessionFilesApi(unpacked!.sessionId, payloads, controller.signal);
+        } else {
+          const payloads = await Promise.all(
+            chunk.map(async (f) => ({ fileName: f.name, base64: await fileToBase64(f) })),
+          );
+          if (seq !== uploadSeqRef.current) return;
+          unpacked =
+            ci === 0
+              ? await uploadDocxFilesForImportApi(payloads, controller.signal)
+              : await appendImportSessionFilesApi(unpacked!.sessionId, payloads, controller.signal);
         }
+      }
+
+      if (!unpacked) return;
+      if (seq !== uploadSeqRef.current) {
+        void deleteImportSessionApi(unpacked.sessionId).catch(() => {});
         return;
       }
       if (prevSessionId && prevSessionId !== unpacked.sessionId) {
@@ -850,9 +984,8 @@ export function ImportModal({
       } else {
         setPdfBatchPlans([]);
       }
-      const defaultTitle = file.name.replace(/\.(?:docx?|pdf)$/i, '');
+      const defaultTitle = deriveDefaultBankTitle(list);
       setBankTitle(defaultTitle);
-      setBankId(slugifyBankId(defaultTitle));
       setDocxStage('handoff');
     } catch (err: unknown) {
       if (
@@ -861,7 +994,13 @@ export function ImportModal({
       ) {
         return;
       }
-      setError(err instanceof Error ? err.message : isPdf ? '解析 PDF 文档失败' : '解析 Word 文档失败');
+      setError(
+        err instanceof Error
+          ? err.message
+          : allPdfOrImg
+            ? '解析 PDF / 图片失败'
+            : '解析 Word 文档失败',
+      );
     } finally {
       if (seq === uploadSeqRef.current) {
         uploadAbortRef.current = null;
@@ -872,40 +1011,221 @@ export function ImportModal({
     }
   }
 
-  async function handleAttachAnswerFile(file: File) {
+  async function handleAppendQuestionFiles(rawFiles: FileList | File[]) {
     if (!session) return;
-    const lower = file.name.toLowerCase();
-    const isPdf = lower.endsWith('.pdf');
-    const isWord = lower.endsWith('.docx') || lower.endsWith('.doc');
-    if (!isPdf && !isWord) {
-      setError('答案文件仅支持 .pdf、.docx 或 .doc 格式。');
+    const list = sortFilesNaturally(Array.from(rawFiles));
+    if (list.length === 0) return;
+
+    const isPdfSession = session.kind === 'pdf';
+    if (isPdfSession) {
+      const valid = list.every((f) => isPdfUploadFile(f) || isImageUploadFile(f));
+      if (!valid) {
+        setError('当前为 PDF / 图片会话，仅支持继续添加 .pdf 或图片截图；如需添加 Word，请先另存为 PDF 或新建导入。');
+        return;
+      }
+    } else {
+      const valid = list.every((f) => isWordUploadFile(f));
+      if (!valid) {
+        setError('当前为 Word 会话，仅支持继续添加 .docx 或 .doc 文档。');
+        return;
+      }
+    }
+
+    setMutatingFiles(true);
+    setError(null);
+    try {
+      const chunks = chunkFilesByByteBudget(list);
+      let updated: DocxSessionSummary = session;
+      for (const chunk of chunks) {
+        const payloads = isPdfSession
+          ? await preparePdfOrImagePayloads(chunk)
+          : await Promise.all(
+              chunk.map(async (f) => ({ fileName: f.name, base64: await fileToBase64(f) })),
+            );
+        updated = await appendImportSessionFilesApi(updated.sessionId, payloads);
+      }
+      setSession(updated);
+      setSessionImages(updated.images);
+      if (updated.kind === 'pdf') {
+        const nextMode =
+          (updated.sourceFiles?.length ?? 0) >= 2 && (session.sourceFiles?.length ?? 1) < 2
+            ? 'files'
+            : pdfSplitMode;
+        rebuildPdfPlansFromSession(updated, nextMode, pdfPagesPerBatch);
+      }
+      showWordToast(`已追加 ${list.length} 个文件，当前共 ${updated.sourceFiles?.length ?? 1} 个文件`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '追加文件失败');
+    } finally {
+      setMutatingFiles(false);
+    }
+  }
+
+  async function handleRemoveQuestionFile(fileId: string) {
+    if (!session) return;
+    setMutatingFiles(true);
+    setError(null);
+    try {
+      const res = await removeImportSessionFileApi(session.sessionId, fileId);
+      if (res.empty || !res.session) {
+        resetDocxFlow({ deleteServerSession: false });
+        return;
+      }
+      setSession(res.session);
+      setSessionImages(res.session.images);
+      if (res.session.kind === 'pdf') {
+        rebuildPdfPlansFromSession(res.session, pdfSplitMode, pdfPagesPerBatch);
+      }
+      showWordToast('已移除该文件');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '移除文件失败');
+    } finally {
+      setMutatingFiles(false);
+    }
+  }
+
+  async function handleMoveQuestionFile(index: number, delta: -1 | 1) {
+    if (!session?.sourceFiles) return;
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= session.sourceFiles.length) return;
+    const ids = session.sourceFiles.map((f) => f.id);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(targetIdx, 0, moved);
+
+    setMutatingFiles(true);
+    setError(null);
+    try {
+      const updated = await reorderImportSessionFilesApi(session.sessionId, ids);
+      setSession(updated);
+      setSessionImages(updated.images);
+      if (updated.kind === 'pdf') {
+        rebuildPdfPlansFromSession(updated, pdfSplitMode, pdfPagesPerBatch);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '调整文件顺序失败');
+    } finally {
+      setMutatingFiles(false);
+    }
+  }
+
+  async function handleAttachAnswerFiles(rawFiles: FileList | File[], mode: 'append' | 'replace') {
+    if (!session) return;
+    const list = sortFilesNaturally(Array.from(rawFiles));
+    if (list.length === 0) return;
+
+    const allWord = list.every((f) => isWordUploadFile(f));
+    const allPdfOrImg = list.every((f) => isPdfUploadFile(f) || isImageUploadFile(f));
+    if (!allWord && !allPdfOrImg) {
+      const hasWord = list.some((f) => isWordUploadFile(f));
+      const hasPdfOrImg = list.some((f) => isPdfUploadFile(f) || isImageUploadFile(f));
+      if (hasWord && hasPdfOrImg) {
+        setError('请将 Word 答案与 PDF / 截图分开附加，或将 Word 另存为 PDF 后与截图合并。');
+      } else {
+        setError('答案仅支持 .pdf、.docx、.doc 或图片截图（.png / .jpg / .webp）。');
+      }
       return;
     }
+
     setAttachingAnswer(true);
     setError(null);
     try {
-      const [base64, detectedPdf] = await Promise.all([
-        fileToBase64(file),
-        isPdf
-          ? file
-              .arrayBuffer()
-              .then((buf) => detectPdfChaptersFromBuffer(buf))
-              .catch(() => ({ pageCount: 0, chapters: [] }))
-          : Promise.resolve(null),
-      ]);
-      const updated = await attachAnswerFileToSessionApi(
-        session.sessionId,
-        file.name,
-        base64,
-        detectedPdf?.chapters,
-      );
+      const chunks = chunkFilesByByteBudget(list);
+      let updated: DocxSessionSummary = session;
+      for (let ci = 0; ci < chunks.length; ci += 1) {
+        const chunk = chunks[ci];
+        const chunkMode: 'append' | 'replace' = ci === 0 ? mode : 'append';
+        const payloads = allPdfOrImg
+          ? await preparePdfOrImagePayloads(chunk)
+          : await Promise.all(
+              chunk.map(async (f) => ({ fileName: f.name, base64: await fileToBase64(f) })),
+            );
+        updated = await attachAnswerFilesToSessionApi(updated.sessionId, payloads, chunkMode);
+      }
       setSession(updated);
       if (updated.kind === 'pdf') {
         rebuildPdfPlansFromSession(updated, pdfSplitMode, pdfPagesPerBatch);
       }
-      showWordToast(`已附加答案文件：${file.name}`);
+      showWordToast(
+        list.length === 1
+          ? `已附加答案：${list[0].name}`
+          : `已附加 ${list.length} 份答案（当前共 ${updated.answerFile?.pageCount ?? list.length} 页）`,
+      );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : '附加答案文件失败');
+      setError(err instanceof Error ? err.message : '附加答案失败');
+    } finally {
+      setAttachingAnswer(false);
+    }
+  }
+
+  async function handlePasteAnswerFromClipboard() {
+    if (!session || attachingAnswer) return;
+    setError(null);
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+        setError('当前浏览器不支持直接读取剪贴板图片，请截图后直接在此页面按 Ctrl+V 粘贴。');
+        return;
+      }
+      const items = await navigator.clipboard.read();
+      const imageBlobs: Blob[] = [];
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith('image/'));
+        if (imgType) {
+          imageBlobs.push(await item.getType(imgType));
+        }
+      }
+      if (imageBlobs.length === 0) {
+        setError('未检测到剪贴板图片；请先截图（如 Win+Shift+S），或直接在此页面按 Ctrl+V 粘贴。');
+        return;
+      }
+      const existingCount = session.answerFile?.files?.length ?? (session.answerFile ? 1 : 0);
+      const files = imageBlobs.map(
+        (blob, idx) =>
+          new File([blob], `答案截图_${existingCount + idx + 1}.png`, {
+            type: blob.type || 'image/png',
+          }),
+      );
+      await handleAttachAnswerFiles(files, 'append');
+    } catch {
+      setError('未能读取剪贴板图片（可能未授权）；请直接在此页面按 Ctrl+V 粘贴截图，或点击「附加答案」选择图片文件。');
+    }
+  }
+
+  async function handleRemoveAnswerItem(fileId: string) {
+    if (!session) return;
+    setAttachingAnswer(true);
+    setError(null);
+    try {
+      const updated = await removeAnswerFileItemFromSessionApi(session.sessionId, fileId);
+      setSession(updated);
+      if (updated.kind === 'pdf') {
+        rebuildPdfPlansFromSession(updated, pdfSplitMode, pdfPagesPerBatch);
+      }
+      showWordToast('已移除该份答案');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '移除答案失败');
+    } finally {
+      setAttachingAnswer(false);
+    }
+  }
+
+  async function handleMoveAnswerItem(index: number, delta: -1 | 1) {
+    if (!session?.answerFile?.files) return;
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= session.answerFile.files.length) return;
+    const ids = session.answerFile.files.map((f) => f.id);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(targetIdx, 0, moved);
+
+    setAttachingAnswer(true);
+    setError(null);
+    try {
+      const updated = await reorderAnswerFilesInSessionApi(session.sessionId, ids);
+      setSession(updated);
+      if (updated.kind === 'pdf') {
+        rebuildPdfPlansFromSession(updated, pdfSplitMode, pdfPagesPerBatch);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '调整答案顺序失败');
     } finally {
       setAttachingAnswer(false);
     }
@@ -1111,7 +1431,7 @@ export function ImportModal({
       const res = await analyzeImportSessionQuestionsApi(
         session.sessionId,
         combinedRaw,
-        bankId || opts?.suggestedId,
+        importMode === 'append' && targetBankId ? targetBankId : 'q',
       );
 
       // Slice enriched questions back into exact batch boundaries
@@ -1150,7 +1470,6 @@ export function ImportModal({
       setSessionParagraphs(res.paragraphs);
       setSessionImages(res.sessionImages);
       if (opts?.suggestedTitle && !bankTitle) setBankTitle(opts.suggestedTitle);
-      if (opts?.suggestedId && !bankId) setBankId(slugifyBankId(opts.suggestedId));
       return rebuilt;
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : '解析校验失败');
@@ -1324,16 +1643,17 @@ export function ImportModal({
       setError('当前没有可导入的题目');
       return;
     }
-    const targetId = importMode === 'append' ? targetBankId : slugifyBankId(bankId || bankTitle);
+    if (importMode === 'append' && !targetBankId) {
+      setError('请选择要追加的目标题库');
+      return;
+    }
+    const targetId = importMode === 'append' ? targetBankId : generateBankId();
     const targetTitle =
       importMode === 'append'
         ? existingBanks.find((b) => b.id === targetId)?.title || bankTitle || targetId
-        : bankTitle.trim() || targetId;
-
-    if (!targetId) {
-      setError('请填写题库 ID 或选择要追加的目标题库');
-      return;
-    }
+        : bankTitle.trim() ||
+          session?.fileName.replace(/\.(?:docx?|pdf|png|jpe?g|webp|bmp|gif)$/i, '') ||
+          '未命名题库';
 
     setCommitting(true);
     setError(null);
@@ -1368,7 +1688,6 @@ export function ImportModal({
     if (jsonBatches.length === 0) {
       const base = file.name.replace(/\.json$/i, '');
       setJsonBankTitle(base);
-      setJsonBankId(slugifyBankId(base));
     }
     e.target.value = '';
   }
@@ -1379,7 +1698,6 @@ export function ImportModal({
     setError(null);
     if (jsonBatches.length === 0) {
       setJsonBankTitle('');
-      setJsonBankId('');
     }
   }
 
@@ -1441,7 +1759,10 @@ export function ImportModal({
         return [];
       }
 
-      const res = await validateImportQuestionsApi(combinedRaw, jsonBankId || opts?.suggestedId);
+      const res = await validateImportQuestionsApi(
+        combinedRaw,
+        importMode === 'append' && targetBankId ? targetBankId : 'q',
+      );
       let cursor = 0;
       const rebuilt: StagedBatch[] = [];
       for (const b of nextBatches) {
@@ -1472,7 +1793,6 @@ export function ImportModal({
 
       setJsonBatches(rebuilt);
       if (opts?.suggestedTitle && !jsonBankTitle) setJsonBankTitle(opts.suggestedTitle);
-      if (opts?.suggestedId && !jsonBankId) setJsonBankId(slugifyBankId(opts.suggestedId));
       return rebuilt;
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'JSON 校验失败');
@@ -1561,19 +1881,15 @@ export function ImportModal({
 
     // Multi-batch staged commit path
     if (jsonBatches.length > 0) {
-      const targetId =
-        importMode === 'append'
-          ? targetBankId
-          : slugifyBankId(jsonBankId || jsonBankTitle || `bank-${Date.now().toString(36)}`);
+      if (importMode === 'append' && !targetBankId) {
+        setError('请选择要追加的目标题库');
+        return;
+      }
+      const targetId = importMode === 'append' ? targetBankId : generateBankId();
       const targetTitle =
         importMode === 'append'
           ? activeTargetBank?.title || jsonBankTitle || targetId
-          : jsonBankTitle.trim() || targetId;
-
-      if (!targetId) {
-        setError('请填写题库名称/ID 或选择要追加的目标题库');
-        return;
-      }
+          : jsonBankTitle.trim() || '未命名题库';
 
       setSubmittingJson(true);
       try {
@@ -1606,14 +1922,13 @@ export function ImportModal({
     setSubmittingJson(true);
     try {
       const parsed = parseJsonPayload(jsonText);
-      const id =
-        importMode === 'append'
-          ? targetBankId
-          : parsed.id || slugifyBankId(parsed.title || `bank-${Date.now().toString(36)}`);
+      const id = importMode === 'append' ? targetBankId : generateBankId();
       const title =
         importMode === 'append'
           ? activeTargetBank?.title || parsed.title || id
-          : parsed.title || id;
+          : parsed.title?.trim() ||
+            loadedJsonFile?.name.replace(/\.json$/i, '') ||
+            '未命名题库';
       const saved = await importBankJson({
         id,
         title,
@@ -1822,22 +2137,52 @@ export function ImportModal({
               <input
                 ref={docxInputRef}
                 type="file"
-                accept=".pdf,.docx,.doc"
+                multiple
+                accept=".pdf,.docx,.doc,.png,.jpg,.jpeg,.webp,.bmp,.gif"
                 className="hidden"
                 onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) void handleDocxFile(file);
+                  const files = e.target.files;
+                  if (files && files.length > 0) void handleDocxFiles(files);
+                  e.target.value = '';
+                }}
+              />
+              <input
+                ref={addQuestionFilesInputRef}
+                type="file"
+                multiple
+                accept={
+                  session?.kind === 'pdf'
+                    ? '.pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif'
+                    : '.docx,.doc'
+                }
+                className="hidden"
+                onChange={(e) => {
+                  const files = e.target.files;
+                  if (files && files.length > 0) void handleAppendQuestionFiles(files);
                   e.target.value = '';
                 }}
               />
               <input
                 ref={answerFileInputRef}
                 type="file"
-                accept=".pdf,.docx,.doc"
+                multiple
+                accept=".pdf,.docx,.doc,.png,.jpg,.jpeg,.webp,.bmp,.gif"
                 className="hidden"
                 onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) void handleAttachAnswerFile(file);
+                  const files = e.target.files;
+                  if (files && files.length > 0) void handleAttachAnswerFiles(files, 'replace');
+                  e.target.value = '';
+                }}
+              />
+              <input
+                ref={appendAnswerFilesInputRef}
+                type="file"
+                multiple
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif"
+                className="hidden"
+                onChange={(e) => {
+                  const files = e.target.files;
+                  if (files && files.length > 0) void handleAttachAnswerFiles(files, 'append');
                   e.target.value = '';
                 }}
               />
@@ -1851,8 +2196,8 @@ export function ImportModal({
                 onDrop={(e) => {
                   e.preventDefault();
                   if (uploadingDocx) return;
-                  const file = e.dataTransfer.files?.[0];
-                  if (file) void handleDocxFile(file);
+                  const files = e.dataTransfer.files;
+                  if (files && files.length > 0) void handleDocxFiles(files);
                 }}
                 onClick={() => {
                   if (!uploadingDocx) docxInputRef.current?.click();
@@ -1868,7 +2213,7 @@ export function ImportModal({
                     <Loader2 className="h-8 w-8 animate-spin text-indigo-600" />
                     <p className="mt-3 text-sm font-medium text-slate-700">
                       {uploadingIsPdf
-                        ? '正在读取 PDF 页数并自动扫描章节目录...'
+                        ? '正在合并并读取 PDF / 图片页数，自动扫描章节目录...'
                         : uploadingIsLegacyDoc
                           ? '正在转换老版 .doc 并解包提取图片（约需数秒）...'
                           : '正在解包文档并提取图片...'}
@@ -1891,10 +2236,10 @@ export function ImportModal({
                       <FileText className="h-6 w-6" />
                     </div>
                     <p className="mt-3 text-sm font-semibold text-slate-800">
-                      拖入 Word (.docx / .doc) 或 PDF (.pdf) 题库，或点击选择文件
+                      拖入 Word / PDF / 题目截图，或点击选择文件（支持一次多选）
                     </p>
                     <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500">
-                      Word 自动抽图生成「标注版 Word」；PDF 自动按章/按页切片、支持附加独立答案文件合成「题+答 PDF」，并支持公式 LaTeX 渲染与原页框选裁剪补图。
+                      支持一次选中多份 PDF 或截图自动合并并按源文件分批，也支持在下一步随时继续添加文件、附加答案文档或直接粘贴答案截图合成「题+答 PDF」。
                     </p>
                   </>
                 )}
@@ -1904,7 +2249,7 @@ export function ImportModal({
 
           {tab === 'docx' && docxStage === 'handoff' && session && (
             <div className="space-y-4">
-              {/* Uploaded File Card (supports direct replace, withdraw & drag-to-replace) */}
+              {/* Uploaded File Card (native multi-file append, reorder, remove, replace & withdraw) */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1914,8 +2259,9 @@ export function ImportModal({
                 onDrop={(e) => {
                   e.preventDefault();
                   setDraggingOverWordCard(false);
-                  const file = e.dataTransfer.files?.[0];
-                  if (file) void handleDocxFile(file);
+                  if (uploadingDocx || mutatingFiles) return;
+                  const files = e.dataTransfer.files;
+                  if (files && files.length > 0) void handleAppendQuestionFiles(files);
                 }}
                 className={`rounded-xl border px-4 py-3 transition-colors ${
                   draggingOverWordCard
@@ -1933,6 +2279,11 @@ export function ImportModal({
                         <span className="truncate text-xs font-semibold text-slate-900">
                           {session.fileName}
                         </span>
+                        {(session.sourceFiles?.length ?? 0) >= 2 && (
+                          <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                            共 {session.sourceFiles!.length} 个文件
+                          </span>
+                        )}
                         {session.convertedFromDoc && (
                           <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
                             已自动转为 .docx
@@ -1967,29 +2318,55 @@ export function ImportModal({
                             </span>
                           </>
                         )}
+                        {draggingOverWordCard && (
+                          <span className="rounded-md bg-indigo-600 px-2 py-0.5 font-medium text-white">
+                            松开以追加到当前文件列表
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {uploadingDocx ? (
+                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                    {uploadingDocx || mutatingFiles ? (
                       <div className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-medium text-indigo-700">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>{uploadingIsLegacyDoc ? '正在转换新文件...' : '正在解析新文件...'}</span>
-                        <button
-                          type="button"
-                          onClick={handleCancelDocxUpload}
-                          className="ml-1 rounded px-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        >
-                          取消
-                        </button>
+                        <span>
+                          {mutatingFiles
+                            ? '正在更新文件列表...'
+                            : uploadingIsLegacyDoc
+                              ? '正在转换新文件...'
+                              : '正在解析新文件...'}
+                        </span>
+                        {uploadingDocx && (
+                          <button
+                            type="button"
+                            onClick={handleCancelDocxUpload}
+                            className="ml-1 rounded px-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          >
+                            取消
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <>
                         <button
                           type="button"
+                          onClick={() => addQuestionFilesInputRef.current?.click()}
+                          title={
+                            session.kind === 'pdf'
+                              ? '继续添加更多 PDF 或题目截图到此会话（也可直接拖入此卡片）'
+                              : '继续添加更多 Word 文档到此会话（也可直接拖入此卡片）'
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/80 px-2.5 py-1.5 text-xs font-medium text-indigo-700 shadow-2xs transition-colors hover:border-indigo-300 hover:bg-indigo-100/70"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>添加文件</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => requestWordFileAction('replace')}
-                          title="直接选择另一个 Word 文件替换（也可直接拖入此卡片）"
+                          title="重新选择文件并替换当前全部文件"
                           className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition-colors hover:border-indigo-300 hover:bg-indigo-50/60 hover:text-indigo-700"
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
@@ -2008,6 +2385,90 @@ export function ImportModal({
                     )}
                   </div>
                 </div>
+
+                {/* Multi-file ordered list (shown when 2+ files are added) */}
+                {(session.sourceFiles?.length ?? 0) >= 2 && (
+                  <div className="mt-2.5 max-h-40 space-y-1 overflow-y-auto border-t border-slate-200/80 pt-2.5 pr-0.5">
+                    {session.sourceFiles!.map((f, idx) => (
+                      <div
+                        key={f.id}
+                        className="flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 text-[11px] ring-1 ring-slate-200/70"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-slate-100 font-mono text-[10px] font-semibold text-slate-500">
+                            {idx + 1}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-semibold ${
+                              f.kind === 'image'
+                                ? 'bg-amber-50 text-amber-700'
+                                : f.kind === 'pdf'
+                                  ? 'bg-rose-50 text-rose-700'
+                                  : 'bg-indigo-50 text-indigo-700'
+                            }`}
+                          >
+                            {f.kind === 'image' ? '截图' : f.kind === 'pdf' ? 'PDF' : 'Word'}
+                          </span>
+                          <span className="truncate font-medium text-slate-800" title={f.fileName}>
+                            {f.fileName}
+                          </span>
+                          {f.startPage !== undefined && f.endPage !== undefined && (
+                            <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                              {f.startPage === f.endPage
+                                ? `P${f.startPage}`
+                                : `P${f.startPage}–P${f.endPage}`}
+                              {f.pageCount ? ` (${f.pageCount}页)` : ''}
+                            </span>
+                          )}
+                          {f.startParagraph !== undefined && f.endParagraph !== undefined && (
+                            <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                              P{f.startParagraph}–P{f.endParagraph}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {f.kind === 'docx' && f.annotatedDownloadUrl && (
+                            <a
+                              href={f.annotatedDownloadUrl}
+                              download
+                              title="单独下载此份标注版 Word"
+                              className="rounded p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-600"
+                            >
+                              <Download className="h-3 w-3" />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            disabled={mutatingFiles || idx === 0}
+                            onClick={() => void handleMoveQuestionFile(idx, -1)}
+                            title="上移"
+                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={mutatingFiles || idx === session.sourceFiles!.length - 1}
+                            onClick={() => void handleMoveQuestionFile(idx, 1)}
+                            title="下移"
+                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={mutatingFiles}
+                            onClick={() => void handleRemoveQuestionFile(f.id)}
+                            title="从此列表中移除"
+                            className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 {confirmWordAction && (
                   <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-2 text-xs text-amber-900">
@@ -2045,63 +2506,172 @@ export function ImportModal({
                 )}
               </div>
 
-              {/* Optional Attached Answer File Slot (Separated Q/A Support) */}
+              {/* Optional Attached Answer File Slot (Separated Q/A + Screenshot Support) */}
               <div
-                onDragOver={(e) => e.preventDefault()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDraggingOverAnswerCard(true);
+                }}
+                onDragLeave={() => setDraggingOverAnswerCard(false)}
                 onDrop={(e) => {
                   e.preventDefault();
+                  setDraggingOverAnswerCard(false);
                   if (attachingAnswer) return;
-                  const file = e.dataTransfer.files?.[0];
-                  if (file) void handleAttachAnswerFile(file);
+                  const files = e.dataTransfer.files;
+                  if (files && files.length > 0) {
+                    void handleAttachAnswerFiles(
+                      files,
+                      session.answerFile?.kind === 'pdf' ? 'append' : 'replace',
+                    );
+                  }
                 }}
                 className={`rounded-xl border px-4 py-2.5 transition-colors ${
-                  session.answerFile
-                    ? 'border-emerald-200 bg-emerald-50/45'
-                    : 'border-dashed border-slate-200 bg-slate-50/50 hover:border-indigo-300'
+                  draggingOverAnswerCard
+                    ? 'border-emerald-400 bg-emerald-50/70 ring-2 ring-emerald-200'
+                    : session.answerFile
+                      ? 'border-emerald-200 bg-emerald-50/45'
+                      : 'border-dashed border-slate-200 bg-slate-50/50 hover:border-indigo-300'
                 }`}
               >
                 {session.answerFile ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2 text-xs">
-                      <span className="shrink-0 rounded-md bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
-                        已附答案
-                      </span>
-                      <span className="truncate font-semibold text-slate-800">
-                        {session.answerFile.fileName}
-                      </span>
-                      {session.answerFile.kind === 'pdf' && session.answerFile.pageCount && (
-                        <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[11px] text-slate-600 ring-1 ring-emerald-200">
-                          共 {session.answerFile.pageCount} 页
-                          {(session.answerFile.chapters?.length ?? 0) >= 2
-                            ? ` · 识别 ${session.answerFile.chapters!.length} 章`
-                            : ''}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                        <span className="shrink-0 rounded-md bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                          已附答案
                         </span>
-                      )}
+                        <span className="truncate font-semibold text-slate-800">
+                          {session.answerFile.fileName}
+                        </span>
+                        {session.answerFile.kind === 'pdf' && session.answerFile.pageCount && (
+                          <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[11px] text-slate-600 ring-1 ring-emerald-200">
+                            共 {session.answerFile.pageCount} 页
+                            {(session.answerFile.imageCount ?? 0) > 0
+                              ? ` · 含 ${session.answerFile.imageCount} 张截图`
+                              : ''}
+                            {(session.answerFile.chapters?.length ?? 0) >= 2
+                              ? ` · 识别 ${session.answerFile.chapters!.length} 章`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {attachingAnswer ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                        ) : (
+                          <>
+                            {session.answerFile.kind === 'pdf' && (
+                              <button
+                                type="button"
+                                onClick={() => appendAnswerFilesInputRef.current?.click()}
+                                title="继续追加更多答案 PDF 或截图"
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/10 px-2 py-1 text-[11px] font-medium text-emerald-800 ring-1 ring-emerald-300/80 hover:bg-emerald-600/20"
+                              >
+                                <Plus className="h-3 w-3" />
+                                <span>继续添加</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handlePasteAnswerFromClipboard()}
+                              title="从剪贴板粘贴答案截图（也可直接按 Ctrl+V）"
+                              className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-50"
+                            >
+                              <ClipboardPaste className="h-3 w-3" />
+                              <span>粘贴截图</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => answerFileInputRef.current?.click()}
+                              className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              <span>更换</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveAnswerFile()}
+                              className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-rose-600 ring-1 ring-rose-200 hover:bg-rose-50"
+                            >
+                              <X className="h-3 w-3" />
+                              <span>移除</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {attachingAnswer ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => answerFileInputRef.current?.click()}
-                            className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50"
-                          >
-                            <RefreshCw className="h-3 w-3" />
-                            <span>更换答案</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleRemoveAnswerFile()}
-                            className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-medium text-rose-600 ring-1 ring-rose-200 hover:bg-rose-50"
-                          >
-                            <X className="h-3 w-3" />
-                            <span>移除</span>
-                          </button>
-                        </>
+
+                    {/* Attached answer files list (shown when 2+ files or image screenshots attached) */}
+                    {session.answerFile.kind === 'pdf' &&
+                      session.answerFile.files &&
+                      (session.answerFile.files.length >= 2 ||
+                        (session.answerFile.imageCount ?? 0) > 0) && (
+                        <div className="max-h-32 space-y-1 overflow-y-auto border-t border-emerald-200/70 pt-2 pr-0.5">
+                          {session.answerFile.files.map((af, idx) => (
+                            <div
+                              key={af.id}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1 text-[11px] ring-1 ring-emerald-200/60"
+                            >
+                              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-emerald-50 font-mono text-[10px] font-semibold text-emerald-700">
+                                  {idx + 1}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-semibold ${
+                                    af.kind === 'image'
+                                      ? 'bg-amber-50 text-amber-700'
+                                      : 'bg-emerald-50 text-emerald-700'
+                                  }`}
+                                >
+                                  {af.kind === 'image' ? '截图' : 'PDF'}
+                                </span>
+                                <span className="truncate font-medium text-slate-800" title={af.fileName}>
+                                  {af.fileName}
+                                </span>
+                                {af.startPage !== undefined && af.endPage !== undefined && (
+                                  <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                    {af.startPage === af.endPage
+                                      ? `答 P${af.startPage}`
+                                      : `答 P${af.startPage}–P${af.endPage}`}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex shrink-0 items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={attachingAnswer || idx === 0}
+                                  onClick={() => void handleMoveAnswerItem(idx, -1)}
+                                  title="上移"
+                                  className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                                >
+                                  <ArrowUp className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    attachingAnswer ||
+                                    idx === session.answerFile!.files!.length - 1
+                                  }
+                                  onClick={() => void handleMoveAnswerItem(idx, 1)}
+                                  title="下移"
+                                  className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                                >
+                                  <ArrowDown className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={attachingAnswer}
+                                  onClick={() => void handleRemoveAnswerItem(af.id)}
+                                  title="移除此份答案"
+                                  className="rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
                       )}
-                    </div>
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -2109,22 +2679,34 @@ export function ImportModal({
                       <FilePlus2 className="h-4 w-4 shrink-0 text-indigo-500" />
                       <span>
                         <strong className="font-medium text-slate-700">题答分离？</strong>
-                        可附加独立参考答案文件（.pdf / .docx / .doc），自动按章配对并合成单批「题+答 PDF」
+                        可附加参考答案（支持 .pdf / Word / 答案截图，可多选或直接 Ctrl+V 粘贴截图），自动合成单批「题+答 PDF」
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      disabled={attachingAnswer}
-                      onClick={() => answerFileInputRef.current?.click()}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-50 disabled:opacity-50"
-                    >
-                      {attachingAnswer ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Plus className="h-3 w-3" />
-                      )}
-                      <span>附加答案文件（可选）</span>
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={attachingAnswer}
+                        onClick={() => answerFileInputRef.current?.click()}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-50 disabled:opacity-50"
+                      >
+                        {attachingAnswer ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Plus className="h-3 w-3" />
+                        )}
+                        <span>附加答案（文件 / 截图）</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={attachingAnswer}
+                        onClick={() => void handlePasteAnswerFromClipboard()}
+                        title="直接粘贴剪贴板中的答案截图（也可按 Ctrl+V）"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200 hover:border-indigo-300 hover:bg-indigo-50/60 hover:text-indigo-700 disabled:opacity-50"
+                      >
+                        <ClipboardPaste className="h-3 w-3" />
+                        <span>粘贴截图</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -2158,6 +2740,28 @@ export function ImportModal({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-[11px] font-medium text-slate-600">切片方式：</span>
+                        {(session.sourceFiles?.length ?? 0) >= 2 && (
+                          <button
+                            type="button"
+                            onClick={() => rebuildPdfPlansFromSession(session, 'files')}
+                            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                              pdfSplitMode === 'files'
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
+                            }`}
+                          >
+                            <span>按源文件分批 ({session.sourceFiles!.length} 批)</span>
+                            <span
+                              className={`rounded px-1 text-[9px] font-semibold ${
+                                pdfSplitMode === 'files'
+                                  ? 'bg-white/20 text-white'
+                                  : 'bg-indigo-100 text-indigo-700'
+                              }`}
+                            >
+                              推荐
+                            </span>
+                          </button>
+                        )}
                         {(session.chapters?.length ?? 0) >= 2 && (
                           <button
                             type="button"
@@ -2169,15 +2773,17 @@ export function ImportModal({
                             }`}
                           >
                             <span>按识别章节 ({session.chapters!.length} 批)</span>
-                            <span
-                              className={`rounded px-1 text-[9px] font-semibold ${
-                                pdfSplitMode === 'chapters'
-                                  ? 'bg-white/20 text-white'
-                                  : 'bg-indigo-100 text-indigo-700'
-                              }`}
-                            >
-                              推荐
-                            </span>
+                            {(session.sourceFiles?.length ?? 0) < 2 && (
+                              <span
+                                className={`rounded px-1 text-[9px] font-semibold ${
+                                  pdfSplitMode === 'chapters'
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-indigo-100 text-indigo-700'
+                                }`}
+                              >
+                                推荐
+                              </span>
+                            )}
                           </button>
                         )}
                         <button
@@ -2512,12 +3118,20 @@ export function ImportModal({
 
                 <div className="mt-3 flex flex-wrap gap-2">
                   <a
-                    href={session.annotatedDownloadUrl}
+                    href={
+                      (session.sourceFiles?.length ?? 0) >= 2
+                        ? getAnnotatedBundleZipUrl(session.sessionId)
+                        : session.annotatedDownloadUrl
+                    }
                     download
                     className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>1. 下载标注版 Word</span>
+                    <span>
+                      {(session.sourceFiles?.length ?? 0) >= 2
+                        ? `1. 下载全部标注版 Word (.zip，共 ${session.sourceFiles!.length} 份)`
+                        : '1. 下载标注版 Word'}
+                    </span>
                   </a>
 
                   {session.answerFile && (
@@ -2531,7 +3145,11 @@ export function ImportModal({
                       className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2 text-xs font-medium text-emerald-800 hover:bg-emerald-100/70"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      <span>下载附加答案文件</span>
+                      <span>
+                        {session.answerFile.kind === 'pdf'
+                          ? `下载参考答案 PDF（${session.answerFile.pageCount ?? 1} 页）`
+                          : '下载附加答案文件'}
+                      </span>
                     </a>
                   )}
 
@@ -3309,27 +3927,20 @@ export function ImportModal({
               {/* Commit Form */}
               <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
                 {importMode === 'replace' ? (
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-slate-500">题库名称</label>
-                      <input
-                        type="text"
-                        value={bankTitle}
-                        onChange={(e) => setBankTitle(e.target.value)}
-                        placeholder="如：高数期中复习题库"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
-                      />
+                  <div>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-medium text-slate-500">题库名称</label>
+                      <span className="text-[10px] text-slate-400">
+                        保存时自动分配全局唯一 UUID，不会与已有题库冲突
+                      </span>
                     </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-slate-500">题库 ID（字母/数字/-）</label>
-                      <input
-                        type="text"
-                        value={bankId}
-                        onChange={(e) => setBankId(e.target.value)}
-                        placeholder="如：calculus-midterm"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400"
-                      />
-                    </div>
+                    <input
+                      type="text"
+                      value={bankTitle}
+                      onChange={(e) => setBankTitle(e.target.value)}
+                      placeholder="如：高数期中复习题库"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
+                    />
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
@@ -3758,28 +4369,19 @@ export function ImportModal({
               {/* Commit Metadata (when creating a new bank with staged batches) or Append Summary */}
               {importMode === 'replace' && jsonBatches.length > 0 && (
                 <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-slate-500">题库名称</label>
-                      <input
-                        type="text"
-                        value={jsonBankTitle}
-                        onChange={(e) => setJsonBankTitle(e.target.value)}
-                        placeholder="如：课程复习题库"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-slate-500">题库 ID（字母/数字/-）</label>
-                      <input
-                        type="text"
-                        value={jsonBankId}
-                        onChange={(e) => setJsonBankId(e.target.value)}
-                        placeholder="自动生成或自定义"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400"
-                      />
-                    </div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-medium text-slate-500">题库名称</label>
+                    <span className="text-[10px] text-slate-400">
+                      保存时自动分配全局唯一 UUID，不会与已有题库冲突
+                    </span>
                   </div>
+                  <input
+                    type="text"
+                    value={jsonBankTitle}
+                    onChange={(e) => setJsonBankTitle(e.target.value)}
+                    placeholder="如：课程复习题库"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
+                  />
                 </div>
               )}
 

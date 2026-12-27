@@ -7,11 +7,14 @@ import {
   appendBankSourceIndex,
   backfillBankAnswers,
   computeBankStats,
+  createBank,
+  createQuestion,
   deleteBank,
   deleteQuestion,
   drawQuestions,
   exportProgressSnapshot,
   findBankAssetPath,
+  generateBankId,
   getBank,
   getBankAssetsDir,
   getBankSourceIndex,
@@ -37,23 +40,33 @@ import {
   validateQuestionList,
 } from '../shared/store.js';
 import {
+  appendFilesToDocxSession,
+  buildAnnotatedDocxBundleZip,
   commitImportSessionAssets,
   deleteImportSession,
   getImportSession,
   getImportSessionAnnotatedDocxPath,
+  getImportSessionFileAnnotatedDocxPath,
   getImportSessionImagePath,
   matchQuestionsToSession,
   rechunkImportSession,
+  removeFileFromDocxSession,
+  reorderDocxSessionFiles,
   saveImportSessionImage,
-  unpackDocxToSession,
+  unpackDocxFilesToSession,
 } from '../shared/docx.js';
 import {
-  attachAnswerFileToSession,
+  appendFilesToPdfSession,
+  attachAnswerFilesToSession,
   buildPdfSliceBuffer,
   getImportSessionAnswerDocxPath,
   getImportSessionPdfPath,
   removeAnswerFileFromSession,
-  unpackPdfToSession,
+  removeAnswerFileItemFromSession,
+  removeFileFromPdfSession,
+  reorderAnswerFilesInSession,
+  reorderPdfSessionFiles,
+  unpackPdfFilesToSession,
   updatePdfSessionChapters,
 } from '../shared/pdf.js';
 import { extractJsonObjectsFromText } from '../shared/json-repair.js';
@@ -310,13 +323,29 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     // Import Workbench: .docx / .pdf staging, answer attach, slicing, analyze, commit
     // =========================================================================
     if (method === 'POST' && pathname === '/api/import/docx') {
-      const body = await readJsonBody<{ fileName?: string; base64?: string }>(req);
-      if (!body.base64) {
+      const body = await readJsonBody<{
+        fileName?: string;
+        base64?: string;
+        files?: Array<{ fileName?: string; base64?: string }>;
+      }>(req);
+      const rawFiles =
+        Array.isArray(body.files) && body.files.length > 0
+          ? body.files
+          : body.base64
+            ? [{ fileName: body.fileName ?? 'document.docx', base64: body.base64 }]
+            : [];
+      if (rawFiles.length === 0) {
         sendJson(res, 400, { error: '请上传有效的 .docx 或 .doc 文件。' });
         return true;
       }
-      const buffer = Buffer.from(body.base64, 'base64');
-      const session = await unpackDocxToSession(buffer, body.fileName ?? 'document.docx');
+      const parsedFiles = rawFiles.map((f, idx) => {
+        if (!f.base64) throw new Error(`第 ${idx + 1} 个 Word 文件内容为空。`);
+        return {
+          fileName: f.fileName ?? `document_${idx + 1}.docx`,
+          buffer: Buffer.from(f.base64, 'base64'),
+        };
+      });
+      const session = await unpackDocxFilesToSession(parsedFiles);
       sendJson(res, 200, { session });
       return true;
     }
@@ -326,14 +355,147 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         fileName?: string;
         base64?: string;
         chapters?: PdfChapterSpan[];
+        files?: Array<{ fileName?: string; base64?: string; chapters?: PdfChapterSpan[] }>;
       }>(req);
-      if (!body.base64) {
-        sendJson(res, 400, { error: '请上传有效的 .pdf 文件。' });
+      const rawFiles =
+        Array.isArray(body.files) && body.files.length > 0
+          ? body.files
+          : body.base64
+            ? [
+                {
+                  fileName: body.fileName ?? 'document.pdf',
+                  base64: body.base64,
+                  chapters: body.chapters,
+                },
+              ]
+            : [];
+      if (rawFiles.length === 0) {
+        sendJson(res, 400, { error: '请上传有效的 .pdf 或图片文件。' });
         return true;
       }
-      const buffer = Buffer.from(body.base64, 'base64');
-      const session = await unpackPdfToSession(buffer, body.fileName ?? 'document.pdf', body.chapters);
+      const parsedFiles = rawFiles.map((f, idx) => {
+        if (!f.base64) throw new Error(`第 ${idx + 1} 个文件内容为空。`);
+        return {
+          fileName: f.fileName ?? `document_${idx + 1}.pdf`,
+          buffer: Buffer.from(f.base64, 'base64'),
+          chapters: f.chapters,
+        };
+      });
+      const session = await unpackPdfFilesToSession(parsedFiles);
       sendJson(res, 200, { session });
+      return true;
+    }
+
+    // Session source files management (append / reorder / remove / per-file annotated docx / bundle zip)
+    const sessionFilesReorderMatch = pathname.match(/^\/api\/import\/sessions\/([^/]+)\/files\/reorder$/);
+    if (sessionFilesReorderMatch && method === 'PUT') {
+      const sessionId = decodeURIComponent(sessionFilesReorderMatch[1]);
+      const existing = await getImportSession(sessionId);
+      if (!existing) {
+        sendJson(res, 404, { error: '导入会话不存在或已过期。' });
+        return true;
+      }
+      const body = await readJsonBody<{ fileIds?: string[] }>(req);
+      const fileIds = Array.isArray(body.fileIds) ? body.fileIds.map(String) : [];
+      const session =
+        existing.kind === 'pdf'
+          ? await reorderPdfSessionFiles(sessionId, fileIds)
+          : await reorderDocxSessionFiles(sessionId, fileIds);
+      sendJson(res, 200, { session });
+      return true;
+    }
+
+    const sessionFileAnnotatedMatch = pathname.match(
+      /^\/api\/import\/sessions\/([^/]+)\/files\/([^/]+)\/annotated\.docx$/,
+    );
+    if (sessionFileAnnotatedMatch && method === 'GET') {
+      const sessionId = decodeURIComponent(sessionFileAnnotatedMatch[1]);
+      const fileId = decodeURIComponent(sessionFileAnnotatedMatch[2]);
+      const session = await getImportSession(sessionId);
+      if (!session) {
+        sendJson(res, 404, { error: '导入会话不存在或已过期。' });
+        return true;
+      }
+      const entry = session.sourceFiles?.find((f) => f.id === fileId);
+      const filePath = getImportSessionFileAnnotatedDocxPath(sessionId, fileId);
+      const data = await fs.readFile(filePath);
+      const baseName = (entry?.fileName ?? session.fileName).replace(/\.docx?$/i, '');
+      const downloadName = `标注版_${baseName}.docx`;
+      res.statusCode = 200;
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="annotated.docx"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+      );
+      res.end(data);
+      return true;
+    }
+
+    const sessionFileItemMatch = pathname.match(/^\/api\/import\/sessions\/([^/]+)\/files\/([^/]+)$/);
+    if (sessionFileItemMatch && method === 'DELETE') {
+      const sessionId = decodeURIComponent(sessionFileItemMatch[1]);
+      const fileId = decodeURIComponent(sessionFileItemMatch[2]);
+      const existing = await getImportSession(sessionId);
+      if (!existing) {
+        sendJson(res, 404, { error: '导入会话不存在或已过期。' });
+        return true;
+      }
+      const result =
+        existing.kind === 'pdf'
+          ? await removeFileFromPdfSession(sessionId, fileId)
+          : await removeFileFromDocxSession(sessionId, fileId);
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    const sessionFilesMatch = pathname.match(/^\/api\/import\/sessions\/([^/]+)\/files$/);
+    if (sessionFilesMatch && method === 'POST') {
+      const sessionId = decodeURIComponent(sessionFilesMatch[1]);
+      const existing = await getImportSession(sessionId);
+      if (!existing) {
+        sendJson(res, 404, { error: '导入会话不存在或已过期。' });
+        return true;
+      }
+      const body = await readJsonBody<{
+        files?: Array<{ fileName?: string; base64?: string; chapters?: PdfChapterSpan[] }>;
+      }>(req);
+      const rawFiles = Array.isArray(body.files) ? body.files : [];
+      if (rawFiles.length === 0) {
+        sendJson(res, 400, { error: '请至少选择一个要追加的文件。' });
+        return true;
+      }
+      const parsedFiles = rawFiles.map((f, idx) => {
+        if (!f.base64) throw new Error(`第 ${idx + 1} 个文件内容为空。`);
+        return {
+          fileName: f.fileName ?? `file_${idx + 1}`,
+          buffer: Buffer.from(f.base64, 'base64'),
+          chapters: f.chapters,
+        };
+      });
+      const session =
+        existing.kind === 'pdf'
+          ? await appendFilesToPdfSession(sessionId, parsedFiles)
+          : await appendFilesToDocxSession(sessionId, parsedFiles);
+      sendJson(res, 200, { session });
+      return true;
+    }
+
+    const sessionAnnotatedBundleMatch = pathname.match(
+      /^\/api\/import\/sessions\/([^/]+)\/annotated-bundle\.zip$/,
+    );
+    if (sessionAnnotatedBundleMatch && method === 'GET') {
+      const sessionId = decodeURIComponent(sessionAnnotatedBundleMatch[1]);
+      const { buffer, downloadName } = await buildAnnotatedDocxBundleZip(sessionId);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="annotated-bundle.zip"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+      );
+      res.end(buffer);
       return true;
     }
 
@@ -353,6 +515,29 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
+    const sessionAttachAnswerReorderMatch = pathname.match(
+      /^\/api\/import\/sessions\/([^/]+)\/attach-answer\/reorder$/,
+    );
+    if (sessionAttachAnswerReorderMatch && method === 'PUT') {
+      const sessionId = decodeURIComponent(sessionAttachAnswerReorderMatch[1]);
+      const body = await readJsonBody<{ fileIds?: string[] }>(req);
+      const fileIds = Array.isArray(body.fileIds) ? body.fileIds.map(String) : [];
+      const session = await reorderAnswerFilesInSession(sessionId, fileIds);
+      sendJson(res, 200, { session });
+      return true;
+    }
+
+    const sessionAttachAnswerItemMatch = pathname.match(
+      /^\/api\/import\/sessions\/([^/]+)\/attach-answer\/([^/]+)$/,
+    );
+    if (sessionAttachAnswerItemMatch && method === 'DELETE') {
+      const sessionId = decodeURIComponent(sessionAttachAnswerItemMatch[1]);
+      const fileId = decodeURIComponent(sessionAttachAnswerItemMatch[2]);
+      const session = await removeAnswerFileItemFromSession(sessionId, fileId);
+      sendJson(res, 200, { session });
+      return true;
+    }
+
     const sessionAttachAnswerMatch = pathname.match(/^\/api\/import\/sessions\/([^/]+)\/attach-answer$/);
     if (sessionAttachAnswerMatch && method === 'POST') {
       const sessionId = decodeURIComponent(sessionAttachAnswerMatch[1]);
@@ -360,13 +545,30 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         fileName?: string;
         base64?: string;
         chapters?: PdfChapterSpan[];
+        files?: Array<{ fileName?: string; base64?: string; chapters?: PdfChapterSpan[] }>;
+        mode?: 'append' | 'replace';
       }>(req);
-      if (!body.base64 || !body.fileName) {
-        sendJson(res, 400, { error: '请上传有效的答案文件（.pdf / .docx / .doc）。' });
+      const hasMulti = Array.isArray(body.files) && body.files.length > 0;
+      const rawFiles = hasMulti
+        ? body.files!
+        : body.base64 && body.fileName
+          ? [{ fileName: body.fileName, base64: body.base64, chapters: body.chapters }]
+          : [];
+      if (rawFiles.length === 0) {
+        sendJson(res, 400, { error: '请上传有效的答案文件（.pdf / .docx / .doc 或图片截图）。' });
         return true;
       }
-      const buffer = Buffer.from(body.base64, 'base64');
-      const session = await attachAnswerFileToSession(sessionId, buffer, body.fileName, body.chapters);
+      const parsedFiles = rawFiles.map((f, idx) => {
+        if (!f.base64) throw new Error(`第 ${idx + 1} 个答案文件内容为空。`);
+        return {
+          fileName: f.fileName ?? `answer_${idx + 1}.png`,
+          buffer: Buffer.from(f.base64, 'base64'),
+          chapters: f.chapters,
+        };
+      });
+      const mode: 'append' | 'replace' =
+        body.mode === 'replace' || (!hasMulti && body.mode !== 'append') ? 'replace' : 'append';
+      const session = await attachAnswerFilesToSession(sessionId, parsedFiles, mode);
       sendJson(res, 200, { session });
       return true;
     }
@@ -640,7 +842,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     if (method === 'POST' && pathname === '/api/import/commit') {
       const body = await readJsonBody<{
-        id: string;
+        id?: string;
         title?: string;
         description?: string;
         mode?: 'replace' | 'append';
@@ -648,8 +850,13 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         questions: unknown[];
       }>(req);
 
-      const safeId = sanitizeBankId(body.id);
       const mode = body.mode === 'append' ? 'append' : 'replace';
+      const safeId =
+        mode === 'append'
+          ? sanitizeBankId(body.id ?? '')
+          : body.id && body.id.trim()
+            ? sanitizeBankId(body.id)
+            : generateBankId();
       let title = typeof body.title === 'string' ? body.title.trim() : '';
       if (mode === 'append' && !title) {
         const existing = await getBank(safeId);
@@ -691,6 +898,18 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     if (method === 'GET' && pathname === '/api/banks') {
       const banks = await listBanks();
       sendJson(res, 200, { banks });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/banks') {
+      const body = await readJsonBody<{ title?: string; description?: string }>(req);
+      const bank = await createBank({
+        title: String(body.title ?? ''),
+        description: typeof body.description === 'string' ? body.description : undefined,
+      });
+      const progress = await getProgress(bank.id);
+      const summary = computeBankStats(bank, progress);
+      sendJson(res, 201, { bank, summary });
       return true;
     }
 
@@ -885,6 +1104,15 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const questionId = decodeURIComponent(sourceCtxMatch[2]);
       const ctx = await getQuestionSourceContext(bankId, questionId);
       sendJson(res, 200, ctx);
+      return true;
+    }
+
+    const qCreateMatch = pathname.match(/^\/api\/banks\/([^/]+)\/questions$/);
+    if (qCreateMatch && method === 'POST') {
+      const bankId = decodeURIComponent(qCreateMatch[1]);
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const { question, summary } = await createQuestion(bankId, body);
+      sendJson(res, 201, { question, summary });
       return true;
     }
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
+  BookPlus,
   Check,
   ChevronDown,
   FolderPlus,
@@ -28,6 +29,7 @@ interface NavbarProps {
   autoSyncEnabled?: boolean;
   onSelectBank: (bankId: string) => void;
   onChangeTab: (tab: NavTab) => void;
+  onOpenCreateBank: () => void;
   onOpenImport: () => void;
   onOpenSettings: () => void;
   onQuickSync?: () => void;
@@ -47,6 +49,7 @@ export function Navbar({
   autoSyncEnabled = false,
   onSelectBank,
   onChangeTab,
+  onOpenCreateBank,
   onOpenImport,
   onOpenSettings,
   onQuickSync,
@@ -138,7 +141,18 @@ export function Navbar({
                     );
                   })}
                 </div>
-                <div className="mt-1 border-t border-slate-100 pt-1">
+                <div className="mt-1 space-y-0.5 border-t border-slate-100 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenCreateBank();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-indigo-700"
+                  >
+                    <BookPlus className="h-3.5 w-3.5 text-indigo-500" />
+                    <span>新建空白题库</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {

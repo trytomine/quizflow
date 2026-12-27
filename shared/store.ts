@@ -23,6 +23,7 @@ import {
   ALLOWED_IMAGE_EXTS,
   DEFAULT_SETTINGS,
   allocateNonCollidingAssetNamesFromExisting,
+  appendSingleQuestionToBank,
   applyAnswerToProgress,
   applyBackfillAnswersToBank,
   applyOverrideToProgress,
@@ -30,9 +31,11 @@ import {
   compareChapterTags,
   computeBankStats,
   computeQuestionWeight,
+  createEmptyBankObject,
   drawQuestionsFromBank,
   evaluateAnswer,
   findBestParagraphIndex,
+  generateBankId,
   mergeBankForAppend,
   mergeBankProgress,
   mergeQuestionProgress,
@@ -58,6 +61,7 @@ export {
   computeQuestionWeight,
   evaluateAnswer,
   findBestParagraphIndex,
+  generateBankId,
   mergeBankProgress,
   mergeQuestionProgress,
   normalizeFillText,
@@ -120,6 +124,38 @@ export async function saveBank(bankInput: unknown): Promise<QuestionBank> {
   const bank = validateBank(bankInput);
   await writeJsonAtomic(path.join(BANKS_DIR, `${bank.id}.json`), bank);
   return bank;
+}
+
+export async function createBank(input: {
+  title: string;
+  description?: string;
+  id?: string;
+}): Promise<QuestionBank> {
+  await ensureDataDirs();
+  const bank = createEmptyBankObject(input);
+  const existing = await getBank(bank.id);
+  if (existing) {
+    throw new Error(`题库 ID "${bank.id}" 已存在。`);
+  }
+  await writeJsonAtomic(path.join(BANKS_DIR, `${bank.id}.json`), bank);
+  return bank;
+}
+
+export async function createQuestion(
+  bankId: string,
+  rawQuestion: Record<string, unknown>,
+): Promise<{ bank: QuestionBank; question: Question; summary: BankSummary }> {
+  const bank = await getBank(bankId);
+  if (!bank) throw new Error(`Bank "${bankId}" not found.`);
+
+  const { bank: nextBank, question } = appendSingleQuestionToBank(bank, rawQuestion);
+  await writeJsonAtomic(path.join(BANKS_DIR, `${bank.id}.json`), nextBank);
+  const progress = await getProgress(bank.id);
+  return {
+    bank: nextBank,
+    question,
+    summary: computeBankStats(nextBank, progress),
+  };
 }
 
 export async function saveOrAppendBank(

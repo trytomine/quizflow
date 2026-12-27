@@ -140,6 +140,12 @@ export function PracticeView({
   const current = session.questions[index];
   const currentProgress = current ? progress.records[current.id] : undefined;
   const currentResponse = current ? responses[current.id] : undefined;
+  const currentBlankCount =
+    current?.type === 'fill_blank'
+      ? Array.isArray(current.answer)
+        ? Math.max(1, current.answer.length)
+        : 1
+      : 0;
   const isRevealed = Boolean(currentResponse) && (instantMode || examSubmitted);
   const imageResolver = (imgId: string) => getAssetUrl(bankId, imgId);
 
@@ -172,7 +178,7 @@ export function PracticeView({
     const rec = progress.records[current.id];
     setShowAi(Boolean(existing && (instantMode || examSubmitted) && rec?.aiExplanation));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, current?.id]);
+  }, [index, current?.id, current?.type, currentBlankCount]);
 
   const answeredCount = Object.keys(responses).length;
   const totalCount = session.questions.length;

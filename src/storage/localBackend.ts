@@ -23,11 +23,13 @@ import {
   ALLOWED_IMAGE_EXTS,
   IMAGE_MIME_BY_EXT,
   allocateNonCollidingAssetNamesFromExisting,
+  appendSingleQuestionToBank,
   applyAnswerToProgress,
   applyBackfillAnswersToBank,
   applyOverrideToProgress,
   applyPatchToProgress,
   computeBankStats,
+  createEmptyBankObject,
   drawQuestionsFromBank,
   findBestParagraphIndex,
   getFileExtension,
@@ -248,15 +250,45 @@ export async function importBankJsonLocal(payload: unknown): Promise<QuestionBan
   return incoming;
 }
 
+export async function createBankLocal(input: {
+  title: string;
+  description?: string;
+}): Promise<{ bank: QuestionBank; summary: BankSummary }> {
+  const bank = createEmptyBankObject(input);
+  await idbPut('banks', bank);
+  const progress = await getProgressLocal(bank.id);
+  return {
+    bank,
+    summary: computeBankStats(bank, progress),
+  };
+}
+
+export async function createQuestionLocal(
+  bankId: string,
+  rawQuestion: Record<string, unknown>,
+): Promise<{ question: Question; summary: BankSummary }> {
+  const id = sanitizeBankId(bankId);
+  const bank = await idbGet<QuestionBank>('banks', id);
+  if (!bank) throw new Error(`未找到题库 "${bankId}"。`);
+
+  const { bank: nextBank, question } = appendSingleQuestionToBank(bank, rawQuestion);
+  await idbPut('banks', nextBank);
+  const progress = await getProgressLocal(id);
+  return {
+    question,
+    summary: computeBankStats(nextBank, progress),
+  };
+}
+
 export async function commitImportLocal(payload: {
-  id: string;
+  id?: string;
   title: string;
   description?: string;
   mode: 'replace' | 'append';
   questions: unknown[];
 }): Promise<QuestionBank> {
   return importBankJsonLocal({
-    id: payload.id,
+    ...(payload.id ? { id: payload.id } : {}),
     title: payload.title,
     description: payload.description,
     questions: payload.questions,

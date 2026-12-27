@@ -4,7 +4,17 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { ensureDocxBuffer } from './doc-convert.js';
 import { getImportSession, type StoredImportSession } from './docx.js';
 import { IMPORT_TMP_DIR, writeJsonAtomic } from './store.js';
-import type { AttachedAnswerFileInfo, PdfChapterSpan } from './types.js';
+import type {
+  AttachedAnswerFileInfo,
+  PdfChapterSpan,
+  SessionSourceFileEntry,
+} from './types.js';
+
+export interface UploadedPdfOrImageInput {
+  fileName: string;
+  buffer: Buffer;
+  chapters?: PdfChapterSpan[];
+}
 
 function sanitizeSessionId(sessionId: string): string {
   const clean = sessionId.trim();
@@ -14,8 +24,90 @@ function sanitizeSessionId(sessionId: string): string {
   return clean;
 }
 
+function sanitizeFileId(fileId: string): string {
+  const clean = fileId.trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(clean)) {
+    throw new Error(`Invalid file id "${fileId}".`);
+  }
+  return clean;
+}
+
 function makePdfSessionId(): string {
   return `pdf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function makeEntryId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function isImageFileName(name: string): boolean {
+  return /\.(png|jpe?g|webp|bmp|gif)$/i.test(name || '');
+}
+
+export function detectImageFormat(buffer: Buffer): 'png' | 'jpeg' | null {
+  if (!buffer || buffer.length < 4) return null;
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return 'png';
+  }
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'jpeg';
+  }
+  return null;
+}
+
+export async function imageBufferToPdfBuffer(buffer: Buffer): Promise<Buffer> {
+  const fmt = detectImageFormat(buffer);
+  if (!fmt) {
+    throw new Error('图片格式不受支持，请使用 PNG 或 JPG 截图。');
+  }
+
+  const doc = await PDFDocument.create();
+  // Copy into a standalone Uint8Array (byteOffset === 0) to avoid pdf-lib JpegEmbedder bug on pooled Node Buffers
+  const cleanBytes = new Uint8Array(buffer.byteLength);
+  cleanBytes.set(buffer);
+  const img = fmt === 'png' ? await doc.embedPng(cleanBytes) : await doc.embedJpg(cleanBytes);
+
+  const naturalW = Math.max(1, img.width);
+  const naturalH = Math.max(1, img.height);
+
+  // Preserve aspect ratio cleanly; target 571pt width inside 595pt (A4 width), cap extreme heights
+  let drawW = 571;
+  let drawH = (naturalH / naturalW) * drawW;
+  if (drawH > 13800) {
+    const scale = 13800 / drawH;
+    drawW = Math.max(100, drawW * scale);
+    drawH = 13800;
+  }
+
+  const marginSide = 12;
+  const marginBottom = 12;
+  const marginTop = 24;
+  const pageW = drawW + marginSide * 2;
+  const pageH = drawH + marginTop + marginBottom;
+
+  const page = doc.addPage([pageW, pageH]);
+  page.drawRectangle({
+    x: 0,
+    y: 0,
+    width: pageW,
+    height: pageH,
+    color: rgb(1, 1, 1),
+  });
+  page.drawImage(img, {
+    x: marginSide,
+    y: marginBottom,
+    width: drawW,
+    height: drawH,
+  });
+
+  const saved = await doc.save();
+  return Buffer.from(saved);
 }
 
 function sanitizeChapters(raw: unknown, pageCount: number): PdfChapterSpan[] {
@@ -27,7 +119,10 @@ function sanitizeChapters(raw: unknown, pageCount: number): PdfChapterSpan[] {
     const obj = item as Record<string, unknown>;
     const title = String(obj.title ?? '').trim();
     const startPage = Math.max(1, Math.min(pageCount, Math.floor(Number(obj.startPage ?? 1) || 1)));
-    const endPage = Math.max(startPage, Math.min(pageCount, Math.floor(Number(obj.endPage ?? startPage) || startPage)));
+    const endPage = Math.max(
+      startPage,
+      Math.min(pageCount, Math.floor(Number(obj.endPage ?? startPage) || startPage)),
+    );
     if (!title) continue;
     out.push({
       index: out.length + 1,
@@ -43,6 +138,179 @@ function sanitizeChapters(raw: unknown, pageCount: number): PdfChapterSpan[] {
   return out;
 }
 
+async function normalizeSingleFileToPdf(input: UploadedPdfOrImageInput): Promise<{
+  pdfBuffer: Buffer;
+  pageCount: number;
+  kind: 'pdf' | 'image';
+  chapters: PdfChapterSpan[];
+}> {
+  if (!input.buffer || input.buffer.length === 0) {
+    throw new Error(`文件「${input.fileName}」内容为空。`);
+  }
+
+  const lower = (input.fileName || '').toLowerCase();
+  const imgFmt = detectImageFormat(input.buffer);
+
+  if (imgFmt || isImageFileName(lower)) {
+    const pdfBuffer = await imageBufferToPdfBuffer(input.buffer);
+    return {
+      pdfBuffer,
+      pageCount: 1,
+      kind: 'image',
+      chapters: [],
+    };
+  }
+
+  if (lower.endsWith('.pdf')) {
+    let pdfDoc: PDFDocument;
+    try {
+      pdfDoc = await PDFDocument.load(input.buffer, { ignoreEncryption: true });
+    } catch (err: unknown) {
+      throw new Error(
+        `无法解析 PDF 文件「${input.fileName}」，请确认文件未损坏且未设置打开密码。（${err instanceof Error ? err.message : String(err)}）`,
+      );
+    }
+    const pageCount = pdfDoc.getPageCount();
+    if (pageCount <= 0) {
+      throw new Error(`PDF 文件「${input.fileName}」不包含任何页面。`);
+    }
+    return {
+      pdfBuffer: input.buffer,
+      pageCount,
+      kind: 'pdf',
+      chapters: sanitizeChapters(input.chapters, pageCount),
+    };
+  }
+
+  throw new Error(`不支持的文件格式「${input.fileName}」，请上传 .pdf 或常见图片截图（.png / .jpg）。`);
+}
+
+function formatMultiFileDisplayName(entries: SessionSourceFileEntry[], fallback: string): string {
+  if (entries.length === 0) return fallback;
+  if (entries.length === 1) return entries[0].fileName;
+  const allImages = entries.every((e) => e.kind === 'image');
+  if (allImages) {
+    return `${entries[0].fileName} 等 ${entries.length} 张截图`;
+  }
+  return `${entries[0].fileName} 等 ${entries.length} 个文件`;
+}
+
+async function rebuildMergedPdf(
+  filesDir: string,
+  entries: SessionSourceFileEntry[],
+  outPath: string,
+): Promise<{
+  entries: SessionSourceFileEntry[];
+  totalPages: number;
+  mergedChapters: PdfChapterSpan[];
+}> {
+  const merged = await PDFDocument.create();
+  const updatedEntries: SessionSourceFileEntry[] = [];
+  const mergedChapters: PdfChapterSpan[] = [];
+  let pageCursor = 1;
+
+  for (const entry of entries) {
+    const filePath = path.join(filesDir, `${sanitizeFileId(entry.id)}.pdf`);
+    const bytes = await fs.readFile(filePath);
+    const srcDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const count = srcDoc.getPageCount();
+    const indices = Array.from({ length: count }, (_, idx) => idx);
+    const copied = await merged.copyPages(srcDoc, indices);
+    for (const p of copied) merged.addPage(p);
+
+    const startPage = pageCursor;
+    const endPage = pageCursor + count - 1;
+
+    const entryChapters = sanitizeChapters(entry.chapters, count);
+    for (const ch of entryChapters) {
+      mergedChapters.push({
+        ...ch,
+        index: mergedChapters.length + 1,
+        startPage: startPage + ch.startPage - 1,
+        endPage: startPage + ch.endPage - 1,
+      });
+    }
+
+    updatedEntries.push({
+      ...entry,
+      startPage,
+      endPage,
+      pageCount: count,
+      ...(entryChapters.length > 0 ? { chapters: entryChapters } : {}),
+    });
+
+    pageCursor = endPage + 1;
+  }
+
+  const savedBytes = await merged.save();
+  await fs.writeFile(outPath, Buffer.from(savedBytes));
+
+  return {
+    entries: updatedEntries,
+    totalPages: Math.max(0, pageCursor - 1),
+    mergedChapters,
+  };
+}
+
+function buildPdfRecommendedSplit(
+  pageCount: number,
+  chapters: PdfChapterSpan[],
+  sourceFiles: SessionSourceFileEntry[],
+) {
+  const partCount =
+    sourceFiles.length >= 2
+      ? sourceFiles.length
+      : chapters.length >= 2
+        ? chapters.length
+        : Math.max(1, Math.ceil(pageCount / 6));
+
+  let reason: string;
+  if (sourceFiles.length >= 2) {
+    reason = `共 ${sourceFiles.length} 个文件（${pageCount} 页），推荐按源文件分批或合并切片`;
+  } else if (chapters.length >= 2) {
+    reason = `已识别 ${chapters.length} 个章节，建议按章切片喂给 AI，公式与题号最稳定`;
+  } else if (pageCount <= 8) {
+    reason = `共 ${pageCount} 页，可直接整份发给 AI 一次转换`;
+  } else {
+    reason = `共 ${pageCount} 页，建议按每 6–8 页切片分批喂给 AI，避免截断`;
+  }
+
+  return {
+    strategy: (pageCount <= 8 && sourceFiles.length <= 1 ? 'single' : 'by_size') as
+      | 'single'
+      | 'by_size',
+    batchSize: 40,
+    partCount,
+    reason,
+  };
+}
+
+async function ensureLegacyPdfFilesMigrated(
+  sessionDir: string,
+  session: StoredImportSession,
+): Promise<SessionSourceFileEntry[]> {
+  const filesDir = path.join(sessionDir, 'files');
+  await fs.mkdir(filesDir, { recursive: true });
+  if (session.sourceFiles && session.sourceFiles.length > 0) {
+    return session.sourceFiles;
+  }
+  const srcPdfPath = path.join(sessionDir, 'source.pdf');
+  const firstId = 'f_1';
+  await fs.copyFile(srcPdfPath, path.join(filesDir, `${firstId}.pdf`));
+  const count = session.pageCount ?? 1;
+  return [
+    {
+      id: firstId,
+      fileName: session.fileName || 'document.pdf',
+      kind: 'pdf',
+      startPage: 1,
+      endPage: count,
+      pageCount: count,
+      ...(session.chapters && session.chapters.length > 0 ? { chapters: session.chapters } : {}),
+    },
+  ];
+}
+
 export function getImportSessionPdfPath(sessionId: string, which: 'question' | 'answer'): string {
   const safeId = sanitizeSessionId(sessionId);
   return path.join(IMPORT_TMP_DIR, safeId, which === 'answer' ? 'answer.pdf' : 'source.pdf');
@@ -53,67 +321,213 @@ export function getImportSessionAnswerDocxPath(sessionId: string): string {
   return path.join(IMPORT_TMP_DIR, safeId, 'answer_annotated.docx');
 }
 
-export async function unpackPdfToSession(
-  buffer: Buffer,
-  fileName: string,
-  rawChapters?: PdfChapterSpan[],
+export async function unpackPdfFilesToSession(
+  files: UploadedPdfOrImageInput[],
 ): Promise<StoredImportSession> {
-  if (!buffer || buffer.length === 0) {
-    throw new Error('PDF 文件内容为空。');
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error('请至少上传一个 .pdf 或图片文件。');
   }
 
-  let pdfDoc: PDFDocument;
-  try {
-    pdfDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
-  } catch (err: unknown) {
-    throw new Error(
-      `无法解析 PDF 文件，请确认文件未损坏且未设置打开密码。（${err instanceof Error ? err.message : String(err)}）`,
-    );
-  }
-
-  const pageCount = pdfDoc.getPageCount();
-  if (pageCount <= 0) {
-    throw new Error('PDF 文件不包含任何页面。');
-  }
+  const normalizedList = await Promise.all(
+    files.map(async (f) => ({
+      fileName: path.basename(f.fileName || 'document.pdf'),
+      ...(await normalizeSingleFileToPdf(f)),
+    })),
+  );
 
   const sessionId = makePdfSessionId();
   const sessionDir = path.join(IMPORT_TMP_DIR, sessionId);
   const imagesDir = path.join(sessionDir, 'images');
+  const filesDir = path.join(sessionDir, 'files');
   await fs.mkdir(imagesDir, { recursive: true });
-  await fs.writeFile(path.join(sessionDir, 'source.pdf'), buffer);
+  await fs.mkdir(filesDir, { recursive: true });
 
-  const chapters = sanitizeChapters(rawChapters, pageCount);
-  const partCount =
-    chapters.length >= 2 ? chapters.length : Math.max(1, Math.ceil(pageCount / 6));
+  const initialEntries: SessionSourceFileEntry[] = [];
+  for (let i = 0; i < normalizedList.length; i += 1) {
+    const item = normalizedList[i];
+    const id = `f_${i + 1}_${Math.random().toString(36).slice(2, 5)}`;
+    await fs.writeFile(path.join(filesDir, `${id}.pdf`), item.pdfBuffer);
+    initialEntries.push({
+      id,
+      fileName: item.fileName,
+      kind: item.kind,
+      pageCount: item.pageCount,
+      ...(item.chapters.length > 0 ? { chapters: item.chapters } : {}),
+    });
+  }
+
+  const rebuilt = await rebuildMergedPdf(filesDir, initialEntries, path.join(sessionDir, 'source.pdf'));
+  const pageCount = rebuilt.totalPages;
+  const displayName = formatMultiFileDisplayName(rebuilt.entries, 'document.pdf');
 
   const session: StoredImportSession = {
     sessionId,
     kind: 'pdf',
-    fileName: fileName || 'document.pdf',
+    fileName: displayName,
     createdAt: new Date().toISOString(),
     paragraphCount: 0,
     totalChars: 0,
     estimatedQuestionCount: Math.max(1, pageCount * 8),
-    recommendedSplit: {
-      strategy: pageCount <= 8 ? 'single' : 'by_size',
-      batchSize: 40,
-      partCount,
-      reason:
-        chapters.length >= 2
-          ? `已识别 ${chapters.length} 个章节，建议按章切片喂给 AI，公式与题号最稳定`
-          : pageCount <= 8
-            ? `共 ${pageCount} 页，可直接整份发给 AI 一次转换`
-            : `共 ${pageCount} 页，建议按每 6–8 页切片分批喂给 AI，避免截断`,
-    },
+    recommendedSplit: buildPdfRecommendedSplit(pageCount, rebuilt.mergedChapters, rebuilt.entries),
     images: [],
     chunks: [],
     paragraphs: [],
     annotatedDownloadUrl: '',
     unsupportedCount: 0,
     pageCount,
-    pdfUrl: `/api/import/sessions/${encodeURIComponent(sessionId)}/pdf`,
-    chapters,
+    pdfUrl: `/api/import/sessions/${encodeURIComponent(sessionId)}/pdf?v=${Date.now()}`,
+    chapters: rebuilt.mergedChapters,
+    sourceFiles: rebuilt.entries,
   };
+
+  await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
+  return session;
+}
+
+export async function unpackPdfToSession(
+  buffer: Buffer,
+  fileName: string,
+  rawChapters?: PdfChapterSpan[],
+): Promise<StoredImportSession> {
+  return unpackPdfFilesToSession([{ fileName, buffer, chapters: rawChapters }]);
+}
+
+export async function appendFilesToPdfSession(
+  sessionId: string,
+  files: UploadedPdfOrImageInput[],
+): Promise<StoredImportSession> {
+  const safeId = sanitizeSessionId(sessionId);
+  const session = await getImportSession(safeId);
+  if (!session) {
+    throw new Error('导入会话不存在或已过期。');
+  }
+  if (session.kind !== 'pdf') {
+    throw new Error('当前会话为 Word 会话，不能直接追加 PDF 或图片。');
+  }
+  if (!Array.isArray(files) || files.length === 0) {
+    return session;
+  }
+
+  const sessionDir = path.join(IMPORT_TMP_DIR, safeId);
+  const filesDir = path.join(sessionDir, 'files');
+  const existingEntries = await ensureLegacyPdfFilesMigrated(sessionDir, session);
+
+  const normalizedList = await Promise.all(
+    files.map(async (f) => ({
+      fileName: path.basename(f.fileName || 'document.pdf'),
+      ...(await normalizeSingleFileToPdf(f)),
+    })),
+  );
+
+  const nextEntries = [...existingEntries];
+  for (const item of normalizedList) {
+    const id = makeEntryId('f');
+    await fs.writeFile(path.join(filesDir, `${id}.pdf`), item.pdfBuffer);
+    nextEntries.push({
+      id,
+      fileName: item.fileName,
+      kind: item.kind,
+      pageCount: item.pageCount,
+      ...(item.chapters.length > 0 ? { chapters: item.chapters } : {}),
+    });
+  }
+
+  const rebuilt = await rebuildMergedPdf(filesDir, nextEntries, path.join(sessionDir, 'source.pdf'));
+  session.fileName = formatMultiFileDisplayName(rebuilt.entries, 'document.pdf');
+  session.pageCount = rebuilt.totalPages;
+  session.chapters = rebuilt.mergedChapters;
+  session.sourceFiles = rebuilt.entries;
+  session.estimatedQuestionCount = Math.max(1, rebuilt.totalPages * 8);
+  session.recommendedSplit = buildPdfRecommendedSplit(
+    rebuilt.totalPages,
+    rebuilt.mergedChapters,
+    rebuilt.entries,
+  );
+  session.pdfUrl = `/api/import/sessions/${encodeURIComponent(safeId)}/pdf?v=${Date.now()}`;
+
+  await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
+  return session;
+}
+
+export async function removeFileFromPdfSession(
+  sessionId: string,
+  fileId: string,
+): Promise<{ session: StoredImportSession | null; empty: boolean }> {
+  const safeId = sanitizeSessionId(sessionId);
+  const safeFileId = sanitizeFileId(fileId);
+  const session = await getImportSession(safeId);
+  if (!session) {
+    throw new Error('导入会话不存在或已过期。');
+  }
+
+  const sessionDir = path.join(IMPORT_TMP_DIR, safeId);
+  const filesDir = path.join(sessionDir, 'files');
+  const existingEntries = await ensureLegacyPdfFilesMigrated(sessionDir, session);
+
+  const remaining = existingEntries.filter((e) => e.id !== safeFileId);
+  await fs.unlink(path.join(filesDir, `${safeFileId}.pdf`)).catch(() => undefined);
+
+  if (remaining.length === 0) {
+    await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+    return { session: null, empty: true };
+  }
+
+  const rebuilt = await rebuildMergedPdf(filesDir, remaining, path.join(sessionDir, 'source.pdf'));
+  session.fileName = formatMultiFileDisplayName(rebuilt.entries, 'document.pdf');
+  session.pageCount = rebuilt.totalPages;
+  session.chapters = rebuilt.mergedChapters;
+  session.sourceFiles = rebuilt.entries;
+  session.estimatedQuestionCount = Math.max(1, rebuilt.totalPages * 8);
+  session.recommendedSplit = buildPdfRecommendedSplit(
+    rebuilt.totalPages,
+    rebuilt.mergedChapters,
+    rebuilt.entries,
+  );
+  session.pdfUrl = `/api/import/sessions/${encodeURIComponent(safeId)}/pdf?v=${Date.now()}`;
+
+  await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
+  return { session, empty: false };
+}
+
+export async function reorderPdfSessionFiles(
+  sessionId: string,
+  fileIds: string[],
+): Promise<StoredImportSession> {
+  const safeId = sanitizeSessionId(sessionId);
+  const session = await getImportSession(safeId);
+  if (!session) {
+    throw new Error('导入会话不存在或已过期。');
+  }
+
+  const sessionDir = path.join(IMPORT_TMP_DIR, safeId);
+  const filesDir = path.join(sessionDir, 'files');
+  const existingEntries = await ensureLegacyPdfFilesMigrated(sessionDir, session);
+
+  const byId = new Map(existingEntries.map((e) => [e.id, e]));
+  const ordered: SessionSourceFileEntry[] = [];
+  const seen = new Set<string>();
+  for (const id of fileIds) {
+    const entry = byId.get(id);
+    if (entry && !seen.has(id)) {
+      ordered.push(entry);
+      seen.add(id);
+    }
+  }
+  for (const entry of existingEntries) {
+    if (!seen.has(entry.id)) ordered.push(entry);
+  }
+
+  const rebuilt = await rebuildMergedPdf(filesDir, ordered, path.join(sessionDir, 'source.pdf'));
+  session.fileName = formatMultiFileDisplayName(rebuilt.entries, 'document.pdf');
+  session.pageCount = rebuilt.totalPages;
+  session.chapters = rebuilt.mergedChapters;
+  session.sourceFiles = rebuilt.entries;
+  session.recommendedSplit = buildPdfRecommendedSplit(
+    rebuilt.totalPages,
+    rebuilt.mergedChapters,
+    rebuilt.entries,
+  );
+  session.pdfUrl = `/api/import/sessions/${encodeURIComponent(safeId)}/pdf?v=${Date.now()}`;
 
   await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
   return session;
@@ -148,69 +562,149 @@ export async function updatePdfSessionChapters(
   return session;
 }
 
-export async function attachAnswerFileToSession(
+async function ensureLegacyAnswerFilesMigrated(
+  sessionDir: string,
+  answerFile: AttachedAnswerFileInfo,
+): Promise<SessionSourceFileEntry[]> {
+  const answerFilesDir = path.join(sessionDir, 'answer_files');
+  await fs.mkdir(answerFilesDir, { recursive: true });
+  if (answerFile.files && answerFile.files.length > 0) {
+    return answerFile.files;
+  }
+  const ansPdfPath = path.join(sessionDir, 'answer.pdf');
+  const firstId = 'af_1';
+  await fs.copyFile(ansPdfPath, path.join(answerFilesDir, `${firstId}.pdf`));
+  const count = answerFile.pageCount ?? 1;
+  return [
+    {
+      id: firstId,
+      fileName: answerFile.fileName || 'answers.pdf',
+      kind: 'pdf',
+      startPage: 1,
+      endPage: count,
+      pageCount: count,
+      ...(answerFile.chapters && answerFile.chapters.length > 0
+        ? { chapters: answerFile.chapters }
+        : {}),
+    },
+  ];
+}
+
+export async function attachAnswerFilesToSession(
   sessionId: string,
-  buffer: Buffer,
-  fileName: string,
-  rawChapters?: PdfChapterSpan[],
+  files: UploadedPdfOrImageInput[],
+  mode: 'append' | 'replace' = 'append',
 ): Promise<StoredImportSession> {
   const safeId = sanitizeSessionId(sessionId);
   const session = await getImportSession(safeId);
   if (!session) {
     throw new Error('导入会话不存在或已过期。');
   }
-  if (!buffer || buffer.length === 0) {
-    throw new Error('答案文件内容为空。');
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error('请上传有效的答案文件（.pdf / .docx / .doc 或图片截图）。');
+  }
+
+  const hasWord = files.some((f) => /\.docx?$/i.test(f.fileName || ''));
+  const hasPdfOrImg = files.some(
+    (f) => /\.pdf$/i.test(f.fileName || '') || isImageFileName(f.fileName || '') || detectImageFormat(f.buffer) !== null,
+  );
+
+  if (hasWord && hasPdfOrImg) {
+    throw new Error('请将 Word 答案与 PDF / 截图分开附加，或将 Word 另存为 PDF 后与截图合并。');
   }
 
   const sessionDir = path.join(IMPORT_TMP_DIR, safeId);
-  const lower = (fileName || '').toLowerCase();
+  const answerFilesDir = path.join(sessionDir, 'answer_files');
 
-  // Clean up any previous answer file
-  await Promise.allSettled([
-    fs.unlink(path.join(sessionDir, 'answer.pdf')),
-    fs.unlink(path.join(sessionDir, 'answer_annotated.docx')),
-  ]);
-
-  let answerInfo: AttachedAnswerFileInfo;
-
-  if (lower.endsWith('.pdf')) {
-    let pdfDoc: PDFDocument;
-    try {
-      pdfDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
-    } catch (err: unknown) {
-      throw new Error(
-        `无法解析答案 PDF 文件，请确认未加密且未损坏。（${err instanceof Error ? err.message : String(err)}）`,
-      );
+  if (hasWord) {
+    if (files.length > 1) {
+      throw new Error('答案暂不支持一次附加多个 Word 文档，请合并为一个 Word 或另存为 PDF 后多选。');
     }
-    const pageCount = pdfDoc.getPageCount();
-    if (pageCount <= 0) {
-      throw new Error('答案 PDF 不包含任何页面。');
+    const target = files[0];
+    if (!target.buffer || target.buffer.length === 0) {
+      throw new Error('答案文件内容为空。');
     }
-    await fs.writeFile(path.join(sessionDir, 'answer.pdf'), buffer);
-    answerInfo = {
-      kind: 'pdf',
-      fileName: fileName || 'answers.pdf',
-      pageCount,
-      chapters: sanitizeChapters(rawChapters, pageCount),
-      pdfUrl: `/api/import/sessions/${encodeURIComponent(safeId)}/answer.pdf`,
-    };
-  } else if (lower.endsWith('.docx') || lower.endsWith('.doc')) {
-    const converted = await ensureDocxBuffer(buffer, fileName);
+    await Promise.allSettled([
+      fs.unlink(path.join(sessionDir, 'answer.pdf')),
+      fs.rm(answerFilesDir, { recursive: true, force: true }),
+    ]);
+    const converted = await ensureDocxBuffer(target.buffer, target.fileName);
     await fs.writeFile(path.join(sessionDir, 'answer_annotated.docx'), converted.buffer);
-    answerInfo = {
+    session.answerFile = {
       kind: 'docx',
-      fileName: fileName || 'answers.docx',
+      fileName: path.basename(target.fileName || 'answers.docx'),
       convertedFromDoc: converted.convertedFromDoc,
       annotatedDownloadUrl: `/api/import/sessions/${encodeURIComponent(safeId)}/answer-annotated.docx`,
     };
-  } else {
-    throw new Error('答案文件仅支持 .pdf、.docx 或 .doc 格式。');
+    await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
+    return session;
   }
 
-  session.answerFile = answerInfo;
+  // PDF and/or image screenshots
+  const normalizedList = await Promise.all(
+    files.map(async (f) => ({
+      fileName: path.basename(f.fileName || 'answer.png'),
+      ...(await normalizeSingleFileToPdf(f)),
+    })),
+  );
+
+  let existingEntries: SessionSourceFileEntry[] = [];
+  if (mode === 'replace' || session.answerFile?.kind !== 'pdf') {
+    await Promise.allSettled([
+      fs.unlink(path.join(sessionDir, 'answer_annotated.docx')),
+      fs.unlink(path.join(sessionDir, 'answer.pdf')),
+      fs.rm(answerFilesDir, { recursive: true, force: true }),
+    ]);
+    await fs.mkdir(answerFilesDir, { recursive: true });
+  } else {
+    existingEntries = await ensureLegacyAnswerFilesMigrated(sessionDir, session.answerFile);
+  }
+
+  const nextEntries = [...existingEntries];
+  for (const item of normalizedList) {
+    const id = makeEntryId('af');
+    await fs.writeFile(path.join(answerFilesDir, `${id}.pdf`), item.pdfBuffer);
+    nextEntries.push({
+      id,
+      fileName: item.fileName,
+      kind: item.kind,
+      pageCount: item.pageCount,
+      ...(item.chapters.length > 0 ? { chapters: item.chapters } : {}),
+    });
+  }
+
+  const rebuilt = await rebuildMergedPdf(
+    answerFilesDir,
+    nextEntries,
+    path.join(sessionDir, 'answer.pdf'),
+  );
+  const imageCount = rebuilt.entries.filter((e) => e.kind === 'image').length;
+
+  session.answerFile = {
+    kind: 'pdf',
+    fileName: formatMultiFileDisplayName(rebuilt.entries, 'answers.pdf'),
+    pageCount: rebuilt.totalPages,
+    chapters: rebuilt.mergedChapters,
+    files: rebuilt.entries,
+    ...(imageCount > 0 ? { imageCount } : {}),
+    pdfUrl: `/api/import/sessions/${encodeURIComponent(safeId)}/answer.pdf?v=${Date.now()}`,
+  };
+
   await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
   return session;
+}
+
+export async function attachAnswerFileToSession(
+  sessionId: string,
+  buffer: Buffer,
+  fileName: string,
+  rawChapters?: PdfChapterSpan[],
+): Promise<StoredImportSession> {
+  return attachAnswerFilesToSession(
+    sessionId,
+    [{ fileName, buffer, chapters: rawChapters }],
+    'replace',
+  );
 }
 
 export async function removeAnswerFileFromSession(sessionId: string): Promise<StoredImportSession> {
@@ -223,8 +717,107 @@ export async function removeAnswerFileFromSession(sessionId: string): Promise<St
   await Promise.allSettled([
     fs.unlink(path.join(sessionDir, 'answer.pdf')),
     fs.unlink(path.join(sessionDir, 'answer_annotated.docx')),
+    fs.rm(path.join(sessionDir, 'answer_files'), { recursive: true, force: true }),
   ]);
   delete session.answerFile;
+  await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
+  return session;
+}
+
+export async function removeAnswerFileItemFromSession(
+  sessionId: string,
+  fileId: string,
+): Promise<StoredImportSession> {
+  const safeId = sanitizeSessionId(sessionId);
+  const safeFileId = sanitizeFileId(fileId);
+  const session = await getImportSession(safeId);
+  if (!session) {
+    throw new Error('导入会话不存在或已过期。');
+  }
+  if (!session.answerFile || session.answerFile.kind !== 'pdf') {
+    return removeAnswerFileFromSession(safeId);
+  }
+
+  const sessionDir = path.join(IMPORT_TMP_DIR, safeId);
+  const answerFilesDir = path.join(sessionDir, 'answer_files');
+  const existingEntries = await ensureLegacyAnswerFilesMigrated(sessionDir, session.answerFile);
+
+  const remaining = existingEntries.filter((e) => e.id !== safeFileId);
+  await fs.unlink(path.join(answerFilesDir, `${safeFileId}.pdf`)).catch(() => undefined);
+
+  if (remaining.length === 0) {
+    return removeAnswerFileFromSession(safeId);
+  }
+
+  const rebuilt = await rebuildMergedPdf(
+    answerFilesDir,
+    remaining,
+    path.join(sessionDir, 'answer.pdf'),
+  );
+  const imageCount = rebuilt.entries.filter((e) => e.kind === 'image').length;
+
+  session.answerFile = {
+    kind: 'pdf',
+    fileName: formatMultiFileDisplayName(rebuilt.entries, 'answers.pdf'),
+    pageCount: rebuilt.totalPages,
+    chapters: rebuilt.mergedChapters,
+    files: rebuilt.entries,
+    ...(imageCount > 0 ? { imageCount } : {}),
+    pdfUrl: `/api/import/sessions/${encodeURIComponent(safeId)}/answer.pdf?v=${Date.now()}`,
+  };
+
+  await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
+  return session;
+}
+
+export async function reorderAnswerFilesInSession(
+  sessionId: string,
+  fileIds: string[],
+): Promise<StoredImportSession> {
+  const safeId = sanitizeSessionId(sessionId);
+  const session = await getImportSession(safeId);
+  if (!session) {
+    throw new Error('导入会话不存在或已过期。');
+  }
+  if (!session.answerFile || session.answerFile.kind !== 'pdf') {
+    return session;
+  }
+
+  const sessionDir = path.join(IMPORT_TMP_DIR, safeId);
+  const answerFilesDir = path.join(sessionDir, 'answer_files');
+  const existingEntries = await ensureLegacyAnswerFilesMigrated(sessionDir, session.answerFile);
+
+  const byId = new Map(existingEntries.map((e) => [e.id, e]));
+  const ordered: SessionSourceFileEntry[] = [];
+  const seen = new Set<string>();
+  for (const id of fileIds) {
+    const entry = byId.get(id);
+    if (entry && !seen.has(id)) {
+      ordered.push(entry);
+      seen.add(id);
+    }
+  }
+  for (const entry of existingEntries) {
+    if (!seen.has(entry.id)) ordered.push(entry);
+  }
+
+  const rebuilt = await rebuildMergedPdf(
+    answerFilesDir,
+    ordered,
+    path.join(sessionDir, 'answer.pdf'),
+  );
+  const imageCount = rebuilt.entries.filter((e) => e.kind === 'image').length;
+
+  session.answerFile = {
+    kind: 'pdf',
+    fileName: formatMultiFileDisplayName(rebuilt.entries, 'answers.pdf'),
+    pageCount: rebuilt.totalPages,
+    chapters: rebuilt.mergedChapters,
+    files: rebuilt.entries,
+    ...(imageCount > 0 ? { imageCount } : {}),
+    pdfUrl: `/api/import/sessions/${encodeURIComponent(safeId)}/answer.pdf?v=${Date.now()}`,
+  };
+
   await writeJsonAtomic(path.join(sessionDir, 'meta.json'), session);
   return session;
 }
