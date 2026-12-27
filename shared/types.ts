@@ -254,6 +254,22 @@ export interface PdfBatchPlan {
   aEnd?: number;
 }
 
+export interface SessionSourceFileEntry {
+  id: string;
+  fileName: string;
+  kind: 'pdf' | 'image' | 'docx';
+  startPage?: number;
+  endPage?: number;
+  pageCount?: number;
+  chapters?: PdfChapterSpan[];
+  startParagraph?: number;
+  endParagraph?: number;
+  paragraphCount?: number;
+  imageCount?: number;
+  convertedFromDoc?: boolean;
+  annotatedDownloadUrl?: string;
+}
+
 export interface AttachedAnswerFileInfo {
   kind: SourceDocKind;
   fileName: string;
@@ -263,6 +279,8 @@ export interface AttachedAnswerFileInfo {
   convertedFromDoc?: boolean;
   annotatedDownloadUrl?: string;
   pdfUrl?: string;
+  files?: SessionSourceFileEntry[];
+  imageCount?: number;
 }
 
 export interface DocxSessionSummary {
@@ -283,6 +301,7 @@ export interface DocxSessionSummary {
   pageCount?: number;
   pdfUrl?: string;
   chapters?: PdfChapterSpan[];
+  sourceFiles?: SessionSourceFileEntry[];
   answerFile?: AttachedAnswerFileInfo;
 }
 

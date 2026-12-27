@@ -1,6 +1,105 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { PdfBatchPlan, PdfChapterSpan } from '../../shared/types';
+import type { PdfBatchPlan, PdfChapterSpan, SessionSourceFileEntry } from '../../shared/types';
+
+export interface NormalizedUploadFile {
+  fileName: string;
+  base64: string;
+  chapters?: PdfChapterSpan[];
+}
+
+export function sortFilesNaturally(files: File[]): File[] {
+  return [...files].sort((a, b) =>
+    a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }),
+  );
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(''));
+}
+
+export async function normalizeImageFileForPdf(
+  file: File,
+): Promise<{ fileName: string; base64: string }> {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const isPng =
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47;
+  const isJpeg =
+    bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+
+  if (isPng || isJpeg) {
+    return {
+      fileName: file.name,
+      base64: arrayBufferToBase64(buf),
+    };
+  }
+
+  // Convert WebP / BMP / GIF / other browser-decodable image formats to lossless PNG via canvas
+  let width = 0;
+  let height = 0;
+  const canvas = document.createElement('canvas');
+
+  if (typeof createImageBitmap === 'function') {
+    const bitmap = await createImageBitmap(file);
+    try {
+      width = bitmap.width;
+      height = bitmap.height;
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('浏览器不支持 Canvas 绘图，无法转换图片。');
+      ctx.drawImage(bitmap, 0, 0);
+    } finally {
+      bitmap.close();
+    }
+  } else {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error(`无法解码图片「${file.name}」`));
+        el.src = objectUrl;
+      });
+      width = img.naturalWidth || img.width;
+      height = img.naturalHeight || img.height;
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('浏览器不支持 Canvas 绘图，无法转换图片。');
+      ctx.drawImage(img, 0, 0);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  const pngBlob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error(`转换图片「${file.name}」为 PNG 失败`));
+    }, 'image/png');
+  });
+
+  const pngBuf = await pngBlob.arrayBuffer();
+  const nextName = /\.png$/i.test(file.name)
+    ? file.name
+    : `${file.name.replace(/\.[^.]+$/, '') || 'screenshot'}.png`;
+  return {
+    fileName: nextName,
+    base64: arrayBufferToBase64(pngBuf),
+  };
+}
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -283,18 +382,50 @@ export async function detectPdfChaptersFromBuffer(
   }
 }
 
+function extractSequenceKey(fileName: string): string | null {
+  const base = fileName.replace(/\.(?:pdf|png|jpe?g|webp|bmp|gif|docx?)$/i, '').trim();
+  if (!base) return null;
+
+  const cnMatch = base.match(/第\s*([一二三四五六七八九十百\d]+)\s*[次章讲节单元套份篇回课]/);
+  if (cnMatch) {
+    const num = parseChineseOrArabicNum(cnMatch[1]);
+    if (num !== null && num > 0) return `seq-${num}`;
+  }
+
+  const kwMatch = base.match(
+    /(?:hw|homework|assignment|lab|ch|chapter|unit|part|set|test|exam|ans|answer|key|作业|练习|实验|测试|试卷|答案|解答)[_\-\s第]*(\d{1,3})/i,
+  );
+  if (kwMatch) {
+    const num = Number(kwMatch[1]);
+    if (Number.isFinite(num) && num > 0) return `seq-${num}`;
+  }
+
+  // Strip parenthesized course codes like (2) / （2） before falling back to standalone number
+  const withoutParens = base.replace(/[（(][^）)]{1,6}[）)]/g, ' ');
+  const nums = Array.from(withoutParens.matchAll(/(\d{1,3})/g));
+  if (nums.length > 0) {
+    const lastNum = Number(nums[nums.length - 1][1]);
+    if (Number.isFinite(lastNum) && lastNum > 0) return `seq-${lastNum}`;
+  }
+  return null;
+}
+
 export function buildPdfBatchPlans(opts: {
   qPageCount: number;
   qChapters?: PdfChapterSpan[];
+  qSourceFiles?: SessionSourceFileEntry[];
   aPageCount?: number;
   aChapters?: PdfChapterSpan[];
-  mode: 'chapters' | 'by_pages' | 'single';
+  aSourceFiles?: SessionSourceFileEntry[];
+  mode: 'files' | 'chapters' | 'by_pages' | 'single';
   pagesPerBatch?: number;
 }): PdfBatchPlan[] {
   const qTotal = Math.max(1, opts.qPageCount);
   const aTotal = opts.aPageCount && opts.aPageCount > 0 ? opts.aPageCount : undefined;
   const qChs = opts.qChapters ?? [];
   const aChs = opts.aChapters ?? [];
+  const qFiles = opts.qSourceFiles ?? [];
+  const aFiles = opts.aSourceFiles ?? [];
 
   if (opts.mode === 'single') {
     return [
@@ -306,6 +437,63 @@ export function buildPdfBatchPlans(opts: {
         ...(aTotal ? { aStart: 1, aEnd: aTotal } : {}),
       },
     ];
+  }
+
+  if (opts.mode === 'files' && qFiles.length >= 2) {
+    // Build unique key lookup for answer source files
+    const aKeyCounts = new Map<string, number>();
+    const aKeyEntry = new Map<string, SessionSourceFileEntry>();
+    for (const af of aFiles) {
+      const k = extractSequenceKey(af.fileName);
+      if (!k) continue;
+      aKeyCounts.set(k, (aKeyCounts.get(k) ?? 0) + 1);
+      aKeyEntry.set(k, af);
+    }
+    const uniqueAnsByKey = new Map<string, SessionSourceFileEntry>();
+    for (const [k, count] of aKeyCounts.entries()) {
+      if (count === 1) {
+        const entry = aKeyEntry.get(k);
+        if (entry) uniqueAnsByKey.set(k, entry);
+      }
+    }
+
+    return qFiles.map((qf, idx) => {
+      const qStart = qf.startPage ?? 1;
+      const qEnd = qf.endPage ?? qStart;
+      const label =
+        qf.fileName.replace(/\.(?:pdf|png|jpe?g|webp|bmp|gif)$/i, '').trim() || qf.fileName;
+
+      let aStart: number | undefined;
+      let aEnd: number | undefined;
+
+      if (aTotal) {
+        let matchedAns: SessionSourceFileEntry | undefined;
+        if (aFiles.length >= 2) {
+          const qKey = extractSequenceKey(qf.fileName);
+          if (qKey && uniqueAnsByKey.has(qKey)) {
+            matchedAns = uniqueAnsByKey.get(qKey);
+          } else if (aFiles.length === qFiles.length) {
+            matchedAns = aFiles[idx];
+          }
+        }
+
+        if (matchedAns && matchedAns.startPage !== undefined) {
+          aStart = matchedAns.startPage;
+          aEnd = matchedAns.endPage ?? matchedAns.startPage;
+        } else {
+          aStart = Math.max(1, Math.min(aTotal, Math.round(((qStart - 1) / qTotal) * aTotal) + 1));
+          aEnd = Math.max(aStart, Math.min(aTotal, Math.round((qEnd / qTotal) * aTotal)));
+        }
+      }
+
+      return {
+        id: `batch-file-${qf.id}`,
+        label,
+        qStart,
+        qEnd,
+        ...(aStart !== undefined && aEnd !== undefined ? { aStart, aEnd } : {}),
+      };
+    });
   }
 
   if (opts.mode === 'chapters' && qChs.length >= 2) {

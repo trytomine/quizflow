@@ -403,6 +403,19 @@ export async function uploadDocxForImportApi(
   return data.session;
 }
 
+export async function uploadDocxFilesForImportApi(
+  files: Array<{ fileName: string; base64: string }>,
+  signal?: AbortSignal,
+): Promise<DocxSessionSummary> {
+  if (IS_STATIC_MODE) throw new Error('便携网页版不支持 Word 解析，请在电脑端导出 .zip 分享包后导入。');
+  const data = await requestJson<{ session: DocxSessionSummary }>('/api/import/docx', {
+    method: 'POST',
+    body: JSON.stringify({ files }),
+    signal,
+  });
+  return data.session;
+}
+
 export async function uploadPdfForImportApi(
   fileName: string,
   base64: string,
@@ -416,6 +429,68 @@ export async function uploadPdfForImportApi(
     signal,
   });
   return data.session;
+}
+
+export async function uploadPdfFilesForImportApi(
+  files: Array<{ fileName: string; base64: string; chapters?: PdfChapterSpan[] }>,
+  signal?: AbortSignal,
+): Promise<DocxSessionSummary> {
+  if (IS_STATIC_MODE) throw new Error('便携网页版不支持 PDF 切片，请在电脑端导出 .zip 分享包后导入。');
+  const data = await requestJson<{ session: DocxSessionSummary }>('/api/import/pdf', {
+    method: 'POST',
+    body: JSON.stringify({ files }),
+    signal,
+  });
+  return data.session;
+}
+
+export async function appendImportSessionFilesApi(
+  sessionId: string,
+  files: Array<{ fileName: string; base64: string; chapters?: PdfChapterSpan[] }>,
+  signal?: AbortSignal,
+): Promise<DocxSessionSummary> {
+  if (IS_STATIC_MODE) throw new Error('便携网页版不支持文档解析。');
+  const data = await requestJson<{ session: DocxSessionSummary }>(
+    `/api/import/sessions/${encodeURIComponent(sessionId)}/files`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ files }),
+      signal,
+    },
+  );
+  return data.session;
+}
+
+export async function removeImportSessionFileApi(
+  sessionId: string,
+  fileId: string,
+): Promise<{ session: DocxSessionSummary | null; empty: boolean }> {
+  if (IS_STATIC_MODE) throw new Error('便携网页版不支持文档解析。');
+  return requestJson(
+    `/api/import/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export async function reorderImportSessionFilesApi(
+  sessionId: string,
+  fileIds: string[],
+): Promise<DocxSessionSummary> {
+  if (IS_STATIC_MODE) throw new Error('便携网页版不支持文档解析。');
+  const data = await requestJson<{ session: DocxSessionSummary }>(
+    `/api/import/sessions/${encodeURIComponent(sessionId)}/files/reorder`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ fileIds }),
+    },
+  );
+  return data.session;
+}
+
+export function getAnnotatedBundleZipUrl(sessionId: string): string {
+  return `/api/import/sessions/${encodeURIComponent(sessionId)}/annotated-bundle.zip`;
 }
 
 export async function attachAnswerFileToSessionApi(
@@ -437,6 +512,24 @@ export async function attachAnswerFileToSessionApi(
   return data.session;
 }
 
+export async function attachAnswerFilesToSessionApi(
+  sessionId: string,
+  files: Array<{ fileName: string; base64: string; chapters?: PdfChapterSpan[] }>,
+  mode: 'append' | 'replace' = 'append',
+  signal?: AbortSignal,
+): Promise<DocxSessionSummary> {
+  if (IS_STATIC_MODE) throw new Error('便携网页版不支持文档解析。');
+  const data = await requestJson<{ session: DocxSessionSummary }>(
+    `/api/import/sessions/${encodeURIComponent(sessionId)}/attach-answer`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ files, mode }),
+      signal,
+    },
+  );
+  return data.session;
+}
+
 export async function removeAnswerFileFromSessionApi(
   sessionId: string,
 ): Promise<DocxSessionSummary> {
@@ -445,6 +538,35 @@ export async function removeAnswerFileFromSessionApi(
     `/api/import/sessions/${encodeURIComponent(sessionId)}/attach-answer`,
     {
       method: 'DELETE',
+    },
+  );
+  return data.session;
+}
+
+export async function removeAnswerFileItemFromSessionApi(
+  sessionId: string,
+  fileId: string,
+): Promise<DocxSessionSummary> {
+  if (IS_STATIC_MODE) throw new Error('便携网页版不支持文档解析。');
+  const data = await requestJson<{ session: DocxSessionSummary }>(
+    `/api/import/sessions/${encodeURIComponent(sessionId)}/attach-answer/${encodeURIComponent(fileId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+  return data.session;
+}
+
+export async function reorderAnswerFilesInSessionApi(
+  sessionId: string,
+  fileIds: string[],
+): Promise<DocxSessionSummary> {
+  if (IS_STATIC_MODE) throw new Error('便携网页版不支持文档解析。');
+  const data = await requestJson<{ session: DocxSessionSummary }>(
+    `/api/import/sessions/${encodeURIComponent(sessionId)}/attach-answer/reorder`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ fileIds }),
     },
   );
   return data.session;
