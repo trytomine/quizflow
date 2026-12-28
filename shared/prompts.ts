@@ -150,6 +150,8 @@ export interface CleaningPromptOptions {
   batchLabel?: string;
   questionPageRange?: string;
   answerPageRange?: string;
+  detectedFigureCount?: number;
+  annotateFigures?: boolean;
 }
 
 function buildSeparateAnswerRule(opts: CleaningPromptOptions): string {
@@ -273,7 +275,20 @@ export function buildBankCleaningPrompt(opts: CleaningPromptOptions = {}): strin
       '   - 所有数学公式、分式、极限、积分、根号、上下标、希腊字母、向量、矩阵、分段函数与区间，请直接识别为标准 LaTeX：行内公式用 `$...$`，独立大公式用 `$$...$$`。',
       '   - 在 JSON 字符串中请对反斜杠双写转义（例如 `"\\\\lim_{x\\\\to 0}\\\\frac{\\\\sin 2x}{\\\\tan 2x}"`）。',
       '   - **绝对不要**把数学公式标成 `[[IMG:TODO:...]]`。',
-      '3. **真正的几何图/坐标系/函数示意图**：仅当题目确实依赖示意图（如“如图 1”、“如下图”、旋转体阴影图、积分路径图、电路图等）时，在 `stem` 对应位置写入 `[[IMG:TODO: 第X页 图Y 简述]]`（例如 `[[IMG:TODO: 第27页 图1 摆线示意图]]`），方便导入后在 QuizFlow 内直接框选原页裁剪补图。',
+      opts.annotateFigures === false
+        ? '3. **真正的几何图/坐标系/函数示意图**：仅当题目确实依赖示意图（如“如图 1”、“如下图”、旋转体阴影图、积分路径图、电路图等）时，在 `stem` 对应位置写入 `[[IMG:TODO: 第X页 图Y 简述]]`（例如 `[[IMG:TODO: 第27页 图1 摆线示意图]]`），方便导入后在 QuizFlow 内直接框选原页裁剪补图。'
+        : opts.detectedFigureCount !== undefined && opts.detectedFigureCount === 0
+          ? [
+              '3. **真正的几何图/坐标系/电路图/函数示意图（支持页边标尺自动裁图）**：',
+              '   - 切片 PDF 四周页边距已印有 `0–100` 百分比刻度尺（横向从左到右 0–100，纵向从上到下 0–100）。',
+              '   - 当题目依赖示意图时，请对照页边刻度尺，在 `stem`（或对应字段）写入 `[[IMG:CROP: P页码 x1,y1,x2,y2 图简述]]`（例如 `[[IMG:CROP: P3 70,58,95,77 图1-2]]`，`x1,y1` 为左上角、`x2,y2` 为右下角），导入后 QuizFlow 会自动从原页裁图并支持微调。',
+              '   - 若实在无法估计坐标，再退回写 `[[IMG:TODO: 第X页 简述]]`。',
+            ].join('\n')
+          : [
+              '3. **真正的几何图/坐标系/电路图/函数示意图（支持自动挂图 + 标尺兜底）**：',
+              '   - **优先引用已标注图号 `[#F1]`**：切片 PDF 中 QuizFlow 已自动为大多数示意图画了蓝色虚线框并贴上 `[#F1]`、`[#F2]`… 标签。题目依赖该图时，只需在 `stem`（或对应字段）写入 `[[IMG:F1]]`（跨页引用也直接写对应 `[#Fn]`），导入后系统会自动从无框原页高清裁切绑定！**切勿把 `[#F1]` 留在正文文本里**。',
+              '   - **未加框图的坐标兜底**：若某张示意图**没有**蓝色虚线框（如扫描件或漏检图），请对照页面四边 `0–100` 百分比刻度尺，写入 `[[IMG:CROP: P页码 x1,y1,x2,y2 图简述]]`（如 `[[IMG:CROP: P3 70,58,95,77 图1-2]]`），系统将自动按框初裁并支持微调；实在无法判断坐标再写 `[[IMG:TODO: 第X页 简述]]`。',
+            ].join('\n'),
       '4. **保留页码溯源**：题目页右上角有 `[#Page N]` 页码标号（例如 `[#Page 27]`）。请在每道题的 `"source": { "location": "Page 27" }` 中填入该题所在页码；不要把 `[#Page N]` 留在 `stem` 正文里。',
       '5. **支持 5 种题型 (`type`)**：',
       '   - `single_choice`（单选）：`options` 为 `[{ "key": "A", "text": "..." }]`，`answer` 为大写字母如 `"B"`。',

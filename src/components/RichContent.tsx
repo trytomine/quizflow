@@ -51,9 +51,13 @@ function parseSegments(text: string): Segment[] {
       segments.push({ kind: 'text', value: text.slice(lastIndex, m.index) });
     }
     const token = m[1].trim();
-    if (token.toUpperCase().startsWith('TODO')) {
+    const upper = token.toUpperCase();
+    if (upper.startsWith('TODO')) {
       const hint = token.replace(/^TODO[:：\s-]*/i, '').trim();
       segments.push({ kind: 'todo', raw: token, hint });
+    } else if (upper.startsWith('CROP')) {
+      const hint = token.replace(/^CROP[:：\s-]*/i, '').trim();
+      segments.push({ kind: 'todo', raw: token, hint: hint ? `坐标补图 · ${hint}` : '坐标补图' });
     } else {
       segments.push({ kind: 'image', id: token });
     }

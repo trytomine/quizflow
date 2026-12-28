@@ -18,6 +18,7 @@ import type {
   DocxParagraph,
   DocxSessionSummary,
   ImportAuditResult,
+  PdfNormalizedRect,
   Question,
   RecommendedSplit,
   SessionSourceFileEntry,
@@ -981,10 +982,19 @@ export async function getImportSessionImagePath(
   return null;
 }
 
+export interface SaveImportSessionImageMeta {
+  preferredId?: string;
+  sourcePage?: number;
+  cropRect?: PdfNormalizedRect;
+  autoSource?: 'figure' | 'ai_crop';
+  figureId?: string;
+}
+
 export async function saveImportSessionImage(
   sessionId: string,
   buffer: Buffer,
   rawExt: string,
+  meta?: SaveImportSessionImageMeta,
 ): Promise<DocxImageInfo> {
   const safeId = sanitizeSessionId(sessionId);
   const session = await getImportSession(safeId);
@@ -992,12 +1002,44 @@ export async function saveImportSessionImage(
 
   const ext = rawExt.startsWith('.') ? rawExt.toLowerCase() : `.${rawExt.toLowerCase()}`;
   const finalExt = BROWSER_SUPPORTED_EXTS.has(ext) ? ext : '.png';
-  const id = `paste_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+
+  const existingIds = new Set(session.images.map((img) => img.id));
+  const rawPreferred = typeof meta?.preferredId === 'string' ? meta.preferredId.trim() : '';
+  let id: string;
+  if (rawPreferred && /^[a-zA-Z0-9_-]{1,40}$/.test(rawPreferred)) {
+    let candidate = rawPreferred;
+    let suffix = 2;
+    while (existingIds.has(candidate)) {
+      candidate = `${rawPreferred}_${suffix}`;
+      suffix += 1;
+    }
+    id = candidate;
+  } else {
+    id = `paste_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+  }
   const filename = `${id}${finalExt}`;
 
   const imagesDir = path.join(IMPORT_TMP_DIR, safeId, 'images');
   await fs.mkdir(imagesDir, { recursive: true });
   await fs.writeFile(path.join(imagesDir, filename), buffer);
+
+  const validSourcePage =
+    typeof meta?.sourcePage === 'number' && Number.isFinite(meta.sourcePage) && meta.sourcePage >= 1
+      ? Math.floor(meta.sourcePage)
+      : undefined;
+  const validCropRect =
+    meta?.cropRect &&
+    typeof meta.cropRect === 'object' &&
+    [meta.cropRect.x, meta.cropRect.y, meta.cropRect.w, meta.cropRect.h].every(
+      (n) => typeof n === 'number' && Number.isFinite(n),
+    )
+      ? {
+          x: Math.max(0, Math.min(1, meta.cropRect.x)),
+          y: Math.max(0, Math.min(1, meta.cropRect.y)),
+          w: Math.max(0.01, Math.min(1, meta.cropRect.w)),
+          h: Math.max(0.01, Math.min(1, meta.cropRect.h)),
+        }
+      : undefined;
 
   const info: DocxImageInfo = {
     id,
@@ -1006,6 +1048,14 @@ export async function saveImportSessionImage(
     supported: true,
     url: `/api/import/sessions/${encodeURIComponent(safeId)}/images/${encodeURIComponent(filename)}`,
     paragraphIndices: [],
+    ...(validSourcePage ? { sourcePage: validSourcePage } : {}),
+    ...(validCropRect ? { cropRect: validCropRect } : {}),
+    ...(meta?.autoSource === 'figure' || meta?.autoSource === 'ai_crop'
+      ? { autoSource: meta.autoSource }
+      : {}),
+    ...(typeof meta?.figureId === 'string' && meta.figureId.trim()
+      ? { figureId: meta.figureId.trim() }
+      : {}),
   };
 
   session.images.push(info);
@@ -1098,7 +1148,8 @@ export function matchQuestionsToSession(
     // 2. Audit image references
     const tokens = collectQuestionImageTokens(q);
     for (const token of tokens) {
-      if (token.toUpperCase().startsWith('TODO')) {
+      const upper = token.toUpperCase();
+      if (upper.startsWith('TODO') || upper.startsWith('CROP')) {
         todoQuestionIds.add(q.id);
         continue;
       }

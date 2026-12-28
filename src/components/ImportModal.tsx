@@ -34,6 +34,7 @@ import type {
   DocxSessionSummary,
   ImportAuditResult,
   PdfBatchPlan,
+  PdfNormalizedRect,
   Question,
   QuestionBank,
   QuestionType,
@@ -41,6 +42,7 @@ import type {
 } from '../../shared/types';
 import { generateBankId } from '../../shared/engine';
 import { parseJsonWithLatexRepair } from '../../shared/json-repair';
+import { matchAutoFigureId, parsePdfCropToken } from '../../shared/pdf-figures';
 import {
   IS_STATIC_MODE,
   analyzeImportSessionQuestionsApi,
@@ -68,12 +70,14 @@ import {
 } from '../api';
 import {
   buildPdfBatchPlans,
-  detectPdfChaptersFromBuffer,
+  inspectPdfFromBuffer,
   normalizeImageFileForPdf,
+  renderAndCropPdfRegions,
   sortFilesNaturally,
   type NormalizedUploadFile,
+  type PdfCropRequest,
 } from '../utils/pdfClient';
-import { PdfCropModal } from './PdfCropModal';
+import { PdfCropModal, type PdfCropResultMeta } from './PdfCropModal';
 import { extractImageTokens, RichContent, stripImageTokens } from './RichContent';
 
 interface ImportModalProps {
@@ -418,7 +422,11 @@ export function ImportModal({
     questionId: string;
     initialPage: number;
     hintText?: string;
+    replaceImgId?: string;
+    initialCropRect?: PdfNormalizedRect;
   } | null>(null);
+  const [annotatePdfSlices, setAnnotatePdfSlices] = useState<boolean>(true);
+  const [autoCroppingStatus, setAutoCroppingStatus] = useState<string | null>(null);
   const [confirmWordAction, setConfirmWordAction] = useState<'discard' | 'replace' | null>(null);
   const [draggingOverWordCard, setDraggingOverWordCard] = useState(false);
   const [draggingOverAnswerCard, setDraggingOverAnswerCard] = useState(false);
@@ -885,13 +893,14 @@ export function ImportModal({
           fileToBase64(file),
           file
             .arrayBuffer()
-            .then((buf) => detectPdfChaptersFromBuffer(buf))
-            .catch(() => ({ pageCount: 0, chapters: [] })),
+            .then((buf) => inspectPdfFromBuffer(buf))
+            .catch(() => ({ pageCount: 0, chapters: [], figures: [] })),
         ]);
         return {
           fileName: file.name,
           base64,
           ...(detected.chapters.length > 0 ? { chapters: detected.chapters } : {}),
+          ...(detected.figures.length > 0 ? { figures: detected.figures } : {}),
         };
       }),
     );
@@ -1325,6 +1334,8 @@ export function ImportModal({
         batchLabel: plan.label,
         questionPageRange: `P${plan.qStart}–P${plan.qEnd}`,
         answerPageRange: hasAnsPdf ? `P${plan.aStart}–P${plan.aEnd}` : undefined,
+        detectedFigureCount: session.figures?.length ?? 0,
+        annotateFigures: annotatePdfSlices,
       });
       await navigator.clipboard.writeText(prompt);
       setCopiedPdfBatchIds((prev) => ({ ...prev, [plan.id]: true }));
@@ -1334,11 +1345,231 @@ export function ImportModal({
     }
   }
 
-  async function handlePdfCroppedForPreviewQuestion(dataUrl: string) {
+  async function replaceImageInPreviewQuestion(
+    questionId: string,
+    oldImgId: string,
+    newImgId: string,
+  ) {
+    const oldToken = `[[IMG:${oldImgId}]]`;
+    const newToken = `[[IMG:${newImgId}]]`;
+    const replaceStr = (s: string) => (s.includes(oldToken) ? s.split(oldToken).join(newToken) : s);
+
+    const nextBatches = wordBatches.map((b) => ({
+      ...b,
+      questions: b.questions.map((q) => {
+        if (q.id !== questionId) return q;
+        return {
+          ...q,
+          stem: replaceStr(q.stem),
+          ...(q.options
+            ? { options: q.options.map((o) => ({ ...o, text: replaceStr(o.text) })) }
+            : {}),
+          answer: Array.isArray(q.answer)
+            ? q.answer.map((a) => replaceStr(a))
+            : replaceStr(q.answer),
+          ...(q.explanation ? { explanation: replaceStr(q.explanation) } : {}),
+        };
+      }),
+    }));
+    await applyWordBatchesWithAnalyze(nextBatches, {
+      pushUndoLabel: `微调裁切图片 ${newImgId}`,
+    });
+    showWordToast(`已更新裁切图片 ${newImgId}`);
+  }
+
+  async function handlePdfCroppedForPreviewQuestion(
+    dataUrl: string,
+    meta?: PdfCropResultMeta,
+  ) {
     if (!session || !pdfCropTarget) return;
-    const uploaded = await uploadImportSessionImageApi(session.sessionId, dataUrl);
-    await attachImageToPreviewQuestion(pdfCropTarget.questionId, uploaded.id);
+    const uploaded = await uploadImportSessionImageApi(session.sessionId, dataUrl, {
+      sourcePage: meta?.page ?? pdfCropTarget.initialPage,
+      cropRect: meta?.rect,
+    });
+    if (pdfCropTarget.replaceImgId) {
+      await replaceImageInPreviewQuestion(
+        pdfCropTarget.questionId,
+        pdfCropTarget.replaceImgId,
+        uploaded.id,
+      );
+    } else {
+      await attachImageToPreviewQuestion(pdfCropTarget.questionId, uploaded.id);
+    }
     setPdfCropTarget(null);
+  }
+
+  async function materializePdfAutoTokens(
+    rawQuestions: unknown[],
+  ): Promise<{ questions: unknown[]; autoCroppedCount: number; reusedCount: number }> {
+    if (!session || session.kind !== 'pdf' || !session.pdfUrl) {
+      return { questions: rawQuestions, autoCroppedCount: 0, reusedCount: 0 };
+    }
+
+    const figureById = new Map((session.figures ?? []).map((f) => [f.id.toUpperCase(), f]));
+    const existingByFigId = new Map<string, DocxImageInfo>();
+    for (const img of sessionImages) {
+      if (img.figureId) existingByFigId.set(img.figureId.toUpperCase(), img);
+    }
+
+    interface PendingCropTask {
+      key: string;
+      page: number;
+      rect: PdfNormalizedRect;
+      autoSource: 'figure' | 'ai_crop';
+      figureId?: string;
+      preferredId: string;
+      hint?: string;
+    }
+
+    const tokenToKey = new Map<string, string>();
+    const keyToExistingImgId = new Map<string, string>();
+    const pendingTasks = new Map<string, PendingCropTask>();
+    const maxPages = session.pageCount ?? 1;
+
+    const scanText = (text: unknown) => {
+      if (typeof text !== 'string' || !text.includes('[[IMG:')) return;
+      const tokens = extractImageTokens(text);
+      for (const rawTok of tokens) {
+        if (tokenToKey.has(rawTok)) continue;
+
+        const figId = matchAutoFigureId(rawTok);
+        if (figId && figureById.has(figId)) {
+          const fig = figureById.get(figId)!;
+          const key = `fig:${fig.id}`;
+          tokenToKey.set(rawTok, key);
+          const already = existingByFigId.get(fig.id.toUpperCase());
+          if (already) {
+            keyToExistingImgId.set(key, already.id);
+          } else if (!pendingTasks.has(key)) {
+            pendingTasks.set(key, {
+              key,
+              page: fig.page,
+              rect: fig.rect,
+              autoSource: 'figure',
+              figureId: fig.id,
+              preferredId: `fig_${fig.id}`,
+            });
+          }
+          continue;
+        }
+
+        const parsedCrop = parsePdfCropToken(rawTok);
+        if (parsedCrop && parsedCrop.page >= 1 && parsedCrop.page <= maxPages) {
+          const r = parsedCrop.rect;
+          const key = `crop:p${parsedCrop.page}:${Math.round(r.x * 1000)}_${Math.round(r.y * 1000)}_${Math.round(r.w * 1000)}_${Math.round(r.h * 1000)}`;
+          tokenToKey.set(rawTok, key);
+          if (!pendingTasks.has(key)) {
+            pendingTasks.set(key, {
+              key,
+              page: parsedCrop.page,
+              rect: parsedCrop.rect,
+              autoSource: 'ai_crop',
+              preferredId: `crop_p${parsedCrop.page}`,
+              hint: parsedCrop.hint,
+            });
+          }
+        }
+      }
+    };
+
+    for (const item of rawQuestions) {
+      if (!item || typeof item !== 'object') continue;
+      const q = item as Record<string, unknown>;
+      scanText(q.stem);
+      if (Array.isArray(q.options)) {
+        for (const opt of q.options) {
+          if (opt && typeof opt === 'object') scanText((opt as Record<string, unknown>).text);
+        }
+      }
+      if (Array.isArray(q.answer)) {
+        for (const a of q.answer) scanText(a);
+      } else {
+        scanText(q.answer);
+      }
+      scanText(q.explanation);
+    }
+
+    if (tokenToKey.size === 0) {
+      return { questions: rawQuestions, autoCroppedCount: 0, reusedCount: 0 };
+    }
+
+    const keyToImgId = new Map<string, string>(keyToExistingImgId);
+    const failedKeys = new Map<string, PendingCropTask>();
+    let autoCroppedCount = 0;
+    const reusedCount = keyToExistingImgId.size;
+
+    if (pendingTasks.size > 0) {
+      setAutoCroppingStatus(`正在从原 PDF 自动裁切 ${pendingTasks.size} 张配图...`);
+      try {
+        const cropReqs: PdfCropRequest[] = Array.from(pendingTasks.values()).map((t) => ({
+          key: t.key,
+          page: t.page,
+          rect: t.rect,
+        }));
+        const croppedMap = await renderAndCropPdfRegions(session.pdfUrl, cropReqs, 2.0);
+        for (const task of pendingTasks.values()) {
+          const dataUrl = croppedMap.get(task.key);
+          if (!dataUrl) {
+            failedKeys.set(task.key, task);
+            continue;
+          }
+          try {
+            const uploaded = await uploadImportSessionImageApi(session.sessionId, dataUrl, {
+              preferredId: task.preferredId,
+              sourcePage: task.page,
+              cropRect: task.rect,
+              autoSource: task.autoSource,
+              figureId: task.figureId,
+            });
+            keyToImgId.set(task.key, uploaded.id);
+            autoCroppedCount += 1;
+          } catch {
+            failedKeys.set(task.key, task);
+          }
+        }
+      } finally {
+        setAutoCroppingStatus(null);
+      }
+    }
+
+    const rewriteStr = (val: unknown): unknown => {
+      if (typeof val !== 'string' || !val.includes('[[IMG:')) return val;
+      return val.replace(/\[\[IMG:([^\]]+)\]\]/g, (full, inner: string) => {
+        const rawTok = inner.trim();
+        const key = tokenToKey.get(rawTok);
+        if (!key) return full;
+        const imgId = keyToImgId.get(key);
+        if (imgId) return `[[IMG:${imgId}]]`;
+        const failed = failedKeys.get(key);
+        if (failed) {
+          const desc = failed.hint ? ` ${failed.hint}` : '';
+          return `[[IMG:TODO: 第${failed.page}页${desc} 自动裁图失败，请手动框选]]`;
+        }
+        return full;
+      });
+    };
+
+    const rewritten = rawQuestions.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const q = item as Record<string, unknown>;
+      return {
+        ...q,
+        stem: rewriteStr(q.stem),
+        ...(Array.isArray(q.options)
+          ? {
+              options: q.options.map((opt) =>
+                opt && typeof opt === 'object'
+                  ? { ...(opt as Record<string, unknown>), text: rewriteStr((opt as Record<string, unknown>).text) }
+                  : opt,
+              ),
+            }
+          : {}),
+        answer: Array.isArray(q.answer) ? q.answer.map((a) => rewriteStr(a)) : rewriteStr(q.answer),
+        ...(typeof q.explanation === 'string' ? { explanation: rewriteStr(q.explanation) } : {}),
+      };
+    });
+
+    return { questions: rewritten, autoCroppedCount, reusedCount };
   }
 
   async function handleCopyAnnotatedPrompt() {
@@ -1497,16 +1728,25 @@ export function ImportModal({
       }
       const nextNum = wordBatches.length + 1;
       const label = `第 ${nextNum} 批`;
+      const materialized = await materializePdfAutoTokens(parsed.questions);
       const rebuilt = await applyWordBatchesWithAnalyze(wordBatches, {
-        pushUndoLabel: `追加${label} (+${parsed.questions.length} 题)`,
+        pushUndoLabel: `追加${label} (+${materialized.questions.length} 题)`,
         suggestedTitle: parsed.title,
         suggestedId: parsed.id,
-        rawIncomingList: parsed.questions,
+        rawIncomingList: materialized.questions,
         incomingBatchMeta: { label, hasMoreHint: parsed.hasMore },
       });
       setBatchJsonInput('');
       const totalNow = rebuilt.reduce((sum, b) => sum + b.questions.length, 0);
-      showWordToast(`已暂存${label}（+${parsed.questions.length} 题），当前累计 ${totalNow} 题`);
+      const cropMsg =
+        materialized.autoCroppedCount > 0
+          ? `，自动从原 PDF 裁切绑定 ${materialized.autoCroppedCount} 张配图`
+          : materialized.reusedCount > 0
+            ? `，复用 ${materialized.reusedCount} 张已裁切配图`
+            : '';
+      showWordToast(
+        `已暂存${label}（+${materialized.questions.length} 题${cropMsg}），当前累计 ${totalNow} 题`,
+      );
       if (enterReviewAfter) {
         setDocxStage('review');
       }
@@ -2301,6 +2541,12 @@ export function ImportModal({
                                 已自动识别 {session.chapters!.length} 章
                               </span>
                             )}
+                            <span className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-2 py-0.5 font-medium text-violet-700">
+                              <ImageIcon className="h-3 w-3" />
+                              {(session.figures?.length ?? 0) > 0
+                                ? `自动标图 ${session.figures!.length} 处`
+                                : '页边标尺坐标兜底'}
+                            </span>
                           </>
                         ) : (
                           <>
@@ -2841,6 +3087,26 @@ export function ImportModal({
                     )}
                   </div>
 
+                  {/* Auto-figure & margin ruler toggle */}
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-indigo-50/60 px-2.5 py-1.5 text-[11px] text-indigo-900">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                      <input
+                        type="checkbox"
+                        checked={annotatePdfSlices}
+                        onChange={(e) => setAnnotatePdfSlices(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>
+                        切片 PDF 自动标注图号 [#Fn] 与页边 0–100 标尺
+                      </span>
+                    </label>
+                    <span className="text-[10px] text-indigo-700/80">
+                      {(session.figures?.length ?? 0) > 0
+                        ? `已定位 ${session.figures!.length} 处插图，AI 引用 [[IMG:F1]] 后将从无框原页自动裁图`
+                        : '扫描件/未框图可由 AI 报标尺坐标自动初裁，导入后可微调'}
+                    </span>
+                  </div>
+
                   {/* Batch List */}
                   <div className="max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
                     {pdfBatchPlans.map((plan) => {
@@ -2856,12 +3122,14 @@ export function ImportModal({
                         qEnd: plan.qEnd,
                         ...(hasAnsPdf ? { aStart: plan.aStart, aEnd: plan.aEnd } : {}),
                         label: plan.label,
+                        annotate: annotatePdfSlices,
                       });
                       const qOnlyUrl = getPdfSliceDownloadUrl(session.sessionId, {
                         kind: 'question',
                         qStart: plan.qStart,
                         qEnd: plan.qEnd,
                         label: plan.label,
+                        annotate: annotatePdfSlices,
                       });
                       const aOnlyUrl = hasAnsPdf
                         ? getPdfSliceDownloadUrl(session.sessionId, {
@@ -3396,6 +3664,13 @@ export function ImportModal({
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/50 p-3 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
                 />
 
+                {autoCroppingStatus && (
+                  <div className="flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs font-medium text-indigo-800">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                    <span>{autoCroppingStatus}</span>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="button"
@@ -3406,20 +3681,30 @@ export function ImportModal({
                   </button>
                   <button
                     type="button"
-                    disabled={analyzing || !batchJsonInput.trim()}
+                    disabled={analyzing || Boolean(autoCroppingStatus) || !batchJsonInput.trim()}
                     onClick={() => void handleAddWordBatch(false)}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100/70 disabled:opacity-40"
                   >
-                    {analyzing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                    {analyzing || autoCroppingStatus ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
                     <span>加入本批并继续粘贴</span>
                   </button>
                   <button
                     type="button"
-                    disabled={analyzing || (!batchJsonInput.trim() && previewQuestions.length === 0)}
+                    disabled={
+                      analyzing ||
+                      Boolean(autoCroppingStatus) ||
+                      (!batchJsonInput.trim() && previewQuestions.length === 0)
+                    }
                     onClick={() => void handleAddWordBatch(true)}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:opacity-40"
                   >
-                    {analyzing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {(analyzing || autoCroppingStatus) && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    )}
                     <span>
                       {batchJsonInput.trim()
                         ? '加入并预览核对'
@@ -3808,16 +4093,78 @@ export function ImportModal({
                           compact
                           onTodoClick={(rawToken) => {
                             if (session.kind === 'pdf' && session.pdfUrl) {
+                              const parsedCrop = parsePdfCropToken(rawToken);
                               setPdfCropTarget({
                                 questionId: q.id,
-                                initialPage: q.source?.pageNumber ?? 1,
-                                hintText: rawToken.replace(/^TODO[:：\s-]*/i, '').trim() || undefined,
+                                initialPage: parsedCrop?.page ?? q.source?.pageNumber ?? 1,
+                                initialCropRect: parsedCrop?.rect,
+                                hintText:
+                                  parsedCrop?.hint ||
+                                  rawToken.replace(/^(?:TODO|CROP)[:：\s-]*/i, '').trim() ||
+                                  undefined,
                               });
                             } else {
                               setActiveDrawerQid(q.id);
                             }
                           }}
                         />
+                        {session.kind === 'pdf' &&
+                          session.pdfUrl &&
+                          (() => {
+                            const boundIds = Array.from(
+                              new Set(
+                                [
+                                  ...extractImageTokens(q.stem),
+                                  ...(q.options ?? []).flatMap((o) => extractImageTokens(o.text)),
+                                  ...(Array.isArray(q.answer)
+                                    ? q.answer.flatMap((a) => extractImageTokens(a))
+                                    : extractImageTokens(q.answer)),
+                                  ...(q.explanation ? extractImageTokens(q.explanation) : []),
+                                ].filter(
+                                  (tok) =>
+                                    !tok.toUpperCase().startsWith('TODO') &&
+                                    !tok.toUpperCase().startsWith('CROP'),
+                                ),
+                              ),
+                            );
+                            if (boundIds.length === 0) return null;
+                            return (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                {boundIds.map((imgId) => {
+                                  const metaImg = sessionImages.find((im) => im.id === imgId);
+                                  const pageHint = metaImg?.sourcePage ?? q.source?.pageNumber ?? 1;
+                                  const badgeLabel =
+                                    metaImg?.autoSource === 'figure'
+                                      ? `自动标图 ${metaImg.figureId ?? imgId}`
+                                      : metaImg?.autoSource === 'ai_crop'
+                                        ? 'AI坐标初裁'
+                                        : imgId;
+                                  return (
+                                    <button
+                                      key={imgId}
+                                      type="button"
+                                      onClick={() =>
+                                        setPdfCropTarget({
+                                          questionId: q.id,
+                                          initialPage: pageHint,
+                                          initialCropRect: metaImg?.cropRect,
+                                          replaceImgId: imgId,
+                                          hintText: `正在微调 ${badgeLabel}（第 ${pageHint} 页）`,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+                                      title="打开原页并预置当前裁切框进行微调"
+                                    >
+                                      <Crop className="h-3 w-3" />
+                                      <span>
+                                        微调 {badgeLabel}（P{pageHint}）
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
                       </div>
 
                       <div
@@ -4601,6 +4948,8 @@ export function ImportModal({
           pdfFileName={session.fileName}
           pageCount={session.pageCount}
           initialPage={pdfCropTarget.initialPage}
+          initialCropRect={pdfCropTarget.initialCropRect}
+          title={pdfCropTarget.replaceImgId ? '微调配图裁切框' : undefined}
           answerPdfUrl={session.answerFile?.kind === 'pdf' ? session.answerFile.pdfUrl : undefined}
           answerPageCount={
             session.answerFile?.kind === 'pdf' ? session.answerFile.pageCount : undefined
