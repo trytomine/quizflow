@@ -10,6 +10,8 @@ import type {
   DrawOptions,
   ImportAuditResult,
   PdfChapterSpan,
+  PdfDetectedFigure,
+  PdfNormalizedRect,
   ProgressMergeStats,
   ProgressSnapshot,
   Question,
@@ -347,6 +349,8 @@ export async function fetchCleaningSchemaPromptApi(opts?: {
   batchLabel?: string;
   questionPageRange?: string;
   answerPageRange?: string;
+  detectedFigureCount?: number;
+  annotateFigures?: boolean;
 }): Promise<string> {
   if (IS_STATIC_MODE) return localBackend.getCleaningSchemaPromptLocal(opts);
   const params = new URLSearchParams();
@@ -361,6 +365,10 @@ export async function fetchCleaningSchemaPromptApi(opts?: {
   if (opts?.batchLabel) params.set('batchLabel', opts.batchLabel);
   if (opts?.questionPageRange) params.set('questionPageRange', opts.questionPageRange);
   if (opts?.answerPageRange) params.set('answerPageRange', opts.answerPageRange);
+  if (typeof opts?.detectedFigureCount === 'number') {
+    params.set('detectedFigureCount', String(opts.detectedFigureCount));
+  }
+  if (opts?.annotateFigures === false) params.set('annotateFigures', '0');
   const qs = params.toString() ? `?${params.toString()}` : '';
   const data = await requestJson<{ prompt: string }>(`/api/prompts/cleaning-schema${qs}`);
   return data.prompt;
@@ -462,7 +470,12 @@ export async function uploadPdfForImportApi(
 }
 
 export async function uploadPdfFilesForImportApi(
-  files: Array<{ fileName: string; base64: string; chapters?: PdfChapterSpan[] }>,
+  files: Array<{
+    fileName: string;
+    base64: string;
+    chapters?: PdfChapterSpan[];
+    figures?: PdfDetectedFigure[];
+  }>,
   signal?: AbortSignal,
 ): Promise<DocxSessionSummary> {
   if (IS_STATIC_MODE) throw new Error('便携网页版不支持 PDF 切片，请在电脑端导出 .zip 分享包后导入。');
@@ -476,7 +489,12 @@ export async function uploadPdfFilesForImportApi(
 
 export async function appendImportSessionFilesApi(
   sessionId: string,
-  files: Array<{ fileName: string; base64: string; chapters?: PdfChapterSpan[] }>,
+  files: Array<{
+    fileName: string;
+    base64: string;
+    chapters?: PdfChapterSpan[];
+    figures?: PdfDetectedFigure[];
+  }>,
   signal?: AbortSignal,
 ): Promise<DocxSessionSummary> {
   if (IS_STATIC_MODE) throw new Error('便携网页版不支持文档解析。');
@@ -611,6 +629,7 @@ export function getPdfSliceDownloadUrl(
     aStart?: number;
     aEnd?: number;
     label?: string;
+    annotate?: boolean;
   },
 ): string {
   const params = new URLSearchParams();
@@ -620,6 +639,7 @@ export function getPdfSliceDownloadUrl(
   if (opts.aStart) params.set('aStart', String(opts.aStart));
   if (opts.aEnd) params.set('aEnd', String(opts.aEnd));
   if (opts.label) params.set('label', opts.label);
+  if (opts.annotate === false) params.set('annotate', '0');
   return `/api/import/sessions/${encodeURIComponent(sessionId)}/pdf-slice?${params.toString()}`;
 }
 
@@ -633,13 +653,20 @@ export async function deleteImportSessionApi(sessionId: string): Promise<void> {
 export async function uploadImportSessionImageApi(
   sessionId: string,
   dataUrl: string,
+  meta?: {
+    preferredId?: string;
+    sourcePage?: number;
+    cropRect?: PdfNormalizedRect;
+    autoSource?: 'figure' | 'ai_crop';
+    figureId?: string;
+  },
 ): Promise<DocxImageInfo> {
   if (IS_STATIC_MODE) throw new Error('便携网页版不支持文档解析。');
   const data = await requestJson<{ image: DocxImageInfo }>(
     `/api/import/sessions/${encodeURIComponent(sessionId)}/upload-image`,
     {
       method: 'POST',
-      body: JSON.stringify({ dataUrl }),
+      body: JSON.stringify({ dataUrl, ...(meta ?? {}) }),
     },
   );
   return data.image;

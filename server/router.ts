@@ -90,6 +90,8 @@ import type {
   BankSourceIndex,
   DrawOptions,
   PdfChapterSpan,
+  PdfDetectedFigure,
+  PdfNormalizedRect,
   Question,
   QuestionProgress,
   SourceDocumentIndex,
@@ -355,7 +357,13 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         fileName?: string;
         base64?: string;
         chapters?: PdfChapterSpan[];
-        files?: Array<{ fileName?: string; base64?: string; chapters?: PdfChapterSpan[] }>;
+        figures?: PdfDetectedFigure[];
+        files?: Array<{
+          fileName?: string;
+          base64?: string;
+          chapters?: PdfChapterSpan[];
+          figures?: PdfDetectedFigure[];
+        }>;
       }>(req);
       const rawFiles =
         Array.isArray(body.files) && body.files.length > 0
@@ -366,6 +374,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
                   fileName: body.fileName ?? 'document.pdf',
                   base64: body.base64,
                   chapters: body.chapters,
+                  figures: body.figures,
                 },
               ]
             : [];
@@ -379,6 +388,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
           fileName: f.fileName ?? `document_${idx + 1}.pdf`,
           buffer: Buffer.from(f.base64, 'base64'),
           chapters: f.chapters,
+          figures: f.figures,
         };
       });
       const session = await unpackPdfFilesToSession(parsedFiles);
@@ -460,7 +470,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         return true;
       }
       const body = await readJsonBody<{
-        files?: Array<{ fileName?: string; base64?: string; chapters?: PdfChapterSpan[] }>;
+        files?: Array<{
+          fileName?: string;
+          base64?: string;
+          chapters?: PdfChapterSpan[];
+          figures?: PdfDetectedFigure[];
+        }>;
       }>(req);
       const rawFiles = Array.isArray(body.files) ? body.files : [];
       if (rawFiles.length === 0) {
@@ -473,6 +488,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
           fileName: f.fileName ?? `file_${idx + 1}`,
           buffer: Buffer.from(f.base64, 'base64'),
           chapters: f.chapters,
+          figures: f.figures,
         };
       });
       const session =
@@ -642,6 +658,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         aStart: numOrUndef('aStart'),
         aEnd: numOrUndef('aEnd'),
         label: url.searchParams.get('label') ?? undefined,
+        annotateFigures: url.searchParams.get('annotate') !== '0',
       });
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/pdf');
@@ -698,9 +715,22 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     const sessionImgUploadMatch = pathname.match(/^\/api\/import\/sessions\/([^/]+)\/upload-image$/);
     if (sessionImgUploadMatch && method === 'POST') {
       const sessionId = decodeURIComponent(sessionImgUploadMatch[1]);
-      const body = await readJsonBody<{ dataUrl: string }>(req);
+      const body = await readJsonBody<{
+        dataUrl: string;
+        preferredId?: string;
+        sourcePage?: number;
+        cropRect?: PdfNormalizedRect;
+        autoSource?: 'figure' | 'ai_crop';
+        figureId?: string;
+      }>(req);
       const { buffer, ext } = parseDataUrl(body.dataUrl ?? '');
-      const info = await saveImportSessionImage(sessionId, buffer, ext);
+      const info = await saveImportSessionImage(sessionId, buffer, ext, {
+        preferredId: body.preferredId,
+        sourcePage: body.sourcePage,
+        cropRect: body.cropRect,
+        autoSource: body.autoSource,
+        figureId: body.figureId,
+      });
       sendJson(res, 201, { image: info });
       return true;
     }
@@ -1459,6 +1489,8 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         splitModeParam === 'single' || splitModeParam === 'by_size' || splitModeParam === 'by_parts'
           ? splitModeParam
           : undefined;
+      const detectedFigureCountParam = Number(url.searchParams.get('detectedFigureCount') ?? '');
+      const annotateFiguresParam = url.searchParams.get('annotateFigures');
       sendJson(res, 200, {
         prompt: buildBankCleaningPrompt({
           mode,
@@ -1472,6 +1504,11 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
           batchLabel: url.searchParams.get('batchLabel') ?? undefined,
           questionPageRange: url.searchParams.get('questionPageRange') ?? undefined,
           answerPageRange: url.searchParams.get('answerPageRange') ?? undefined,
+          detectedFigureCount:
+            Number.isFinite(detectedFigureCountParam) && detectedFigureCountParam >= 0
+              ? Math.floor(detectedFigureCountParam)
+              : undefined,
+          annotateFigures: annotateFiguresParam === '0' ? false : true,
         }),
       });
       return true;

@@ -7,6 +7,7 @@ import { IMPORT_TMP_DIR, writeJsonAtomic } from './store.js';
 import type {
   AttachedAnswerFileInfo,
   PdfChapterSpan,
+  PdfDetectedFigure,
   SessionSourceFileEntry,
 } from './types.js';
 
@@ -14,6 +15,7 @@ export interface UploadedPdfOrImageInput {
   fileName: string;
   buffer: Buffer;
   chapters?: PdfChapterSpan[];
+  figures?: PdfDetectedFigure[];
 }
 
 function sanitizeSessionId(sessionId: string): string {
@@ -138,11 +140,44 @@ function sanitizeChapters(raw: unknown, pageCount: number): PdfChapterSpan[] {
   return out;
 }
 
+function sanitizeFigures(raw: unknown, pageCount: number): PdfDetectedFigure[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PdfDetectedFigure[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const page = Math.max(1, Math.min(pageCount, Math.floor(Number(obj.page ?? 1) || 1)));
+    const rectObj = obj.rect && typeof obj.rect === 'object' ? (obj.rect as Record<string, unknown>) : null;
+    if (!rectObj) continue;
+    const x = Math.max(0, Math.min(1, Number(rectObj.x ?? 0)));
+    const y = Math.max(0, Math.min(1, Number(rectObj.y ?? 0)));
+    const w = Math.max(0, Math.min(1 - x, Number(rectObj.w ?? 0)));
+    const h = Math.max(0, Math.min(1 - y, Number(rectObj.h ?? 0)));
+    if (![x, y, w, h].every((n) => Number.isFinite(n)) || w < 0.01 || h < 0.01) continue;
+    const kind: 'image' | 'form' | 'vector' =
+      obj.kind === 'image' || obj.kind === 'form' || obj.kind === 'vector' ? obj.kind : 'image';
+    out.push({
+      id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `F${out.length + 1}`,
+      page,
+      rect: {
+        x: Math.round(x * 10000) / 10000,
+        y: Math.round(y * 10000) / 10000,
+        w: Math.round(w * 10000) / 10000,
+        h: Math.round(h * 10000) / 10000,
+      },
+      kind,
+    });
+  }
+  return out;
+}
+
 async function normalizeSingleFileToPdf(input: UploadedPdfOrImageInput): Promise<{
   pdfBuffer: Buffer;
   pageCount: number;
   kind: 'pdf' | 'image';
   chapters: PdfChapterSpan[];
+  figures: PdfDetectedFigure[];
 }> {
   if (!input.buffer || input.buffer.length === 0) {
     throw new Error(`文件「${input.fileName}」内容为空。`);
@@ -158,6 +193,7 @@ async function normalizeSingleFileToPdf(input: UploadedPdfOrImageInput): Promise
       pageCount: 1,
       kind: 'image',
       chapters: [],
+      figures: [],
     };
   }
 
@@ -179,6 +215,7 @@ async function normalizeSingleFileToPdf(input: UploadedPdfOrImageInput): Promise
       pageCount,
       kind: 'pdf',
       chapters: sanitizeChapters(input.chapters, pageCount),
+      figures: sanitizeFigures(input.figures, pageCount),
     };
   }
 
@@ -203,10 +240,12 @@ async function rebuildMergedPdf(
   entries: SessionSourceFileEntry[];
   totalPages: number;
   mergedChapters: PdfChapterSpan[];
+  mergedFigures: PdfDetectedFigure[];
 }> {
   const merged = await PDFDocument.create();
   const updatedEntries: SessionSourceFileEntry[] = [];
   const mergedChapters: PdfChapterSpan[] = [];
+  const mergedFiguresRaw: PdfDetectedFigure[] = [];
   let pageCursor = 1;
 
   for (const entry of entries) {
@@ -231,16 +270,35 @@ async function rebuildMergedPdf(
       });
     }
 
+    const entryFigures = sanitizeFigures(entry.figures, count);
+    for (const fig of entryFigures) {
+      mergedFiguresRaw.push({
+        ...fig,
+        page: startPage + fig.page - 1,
+      });
+    }
+
     updatedEntries.push({
       ...entry,
       startPage,
       endPage,
       pageCount: count,
       ...(entryChapters.length > 0 ? { chapters: entryChapters } : {}),
+      ...(entryFigures.length > 0 ? { figures: entryFigures } : {}),
     });
 
     pageCursor = endPage + 1;
   }
+
+  mergedFiguresRaw.sort((a, b) => {
+    if (a.page !== b.page) return a.page - b.page;
+    if (Math.abs(a.rect.y - b.rect.y) > 0.03) return a.rect.y - b.rect.y;
+    return a.rect.x - b.rect.x;
+  });
+  const mergedFigures: PdfDetectedFigure[] = mergedFiguresRaw.map((fig, idx) => ({
+    ...fig,
+    id: `F${idx + 1}`,
+  }));
 
   const savedBytes = await merged.save();
   await fs.writeFile(outPath, Buffer.from(savedBytes));
@@ -249,6 +307,7 @@ async function rebuildMergedPdf(
     entries: updatedEntries,
     totalPages: Math.max(0, pageCursor - 1),
     mergedChapters,
+    mergedFigures,
   };
 }
 
@@ -353,6 +412,7 @@ export async function unpackPdfFilesToSession(
       kind: item.kind,
       pageCount: item.pageCount,
       ...(item.chapters.length > 0 ? { chapters: item.chapters } : {}),
+      ...(item.figures.length > 0 ? { figures: item.figures } : {}),
     });
   }
 
@@ -377,6 +437,7 @@ export async function unpackPdfFilesToSession(
     pageCount,
     pdfUrl: `/api/import/sessions/${encodeURIComponent(sessionId)}/pdf?v=${Date.now()}`,
     chapters: rebuilt.mergedChapters,
+    figures: rebuilt.mergedFigures,
     sourceFiles: rebuilt.entries,
   };
 
@@ -429,6 +490,7 @@ export async function appendFilesToPdfSession(
       kind: item.kind,
       pageCount: item.pageCount,
       ...(item.chapters.length > 0 ? { chapters: item.chapters } : {}),
+      ...(item.figures.length > 0 ? { figures: item.figures } : {}),
     });
   }
 
@@ -436,6 +498,7 @@ export async function appendFilesToPdfSession(
   session.fileName = formatMultiFileDisplayName(rebuilt.entries, 'document.pdf');
   session.pageCount = rebuilt.totalPages;
   session.chapters = rebuilt.mergedChapters;
+  session.figures = rebuilt.mergedFigures;
   session.sourceFiles = rebuilt.entries;
   session.estimatedQuestionCount = Math.max(1, rebuilt.totalPages * 8);
   session.recommendedSplit = buildPdfRecommendedSplit(
@@ -476,6 +539,7 @@ export async function removeFileFromPdfSession(
   session.fileName = formatMultiFileDisplayName(rebuilt.entries, 'document.pdf');
   session.pageCount = rebuilt.totalPages;
   session.chapters = rebuilt.mergedChapters;
+  session.figures = rebuilt.mergedFigures;
   session.sourceFiles = rebuilt.entries;
   session.estimatedQuestionCount = Math.max(1, rebuilt.totalPages * 8);
   session.recommendedSplit = buildPdfRecommendedSplit(
@@ -521,6 +585,7 @@ export async function reorderPdfSessionFiles(
   session.fileName = formatMultiFileDisplayName(rebuilt.entries, 'document.pdf');
   session.pageCount = rebuilt.totalPages;
   session.chapters = rebuilt.mergedChapters;
+  session.figures = rebuilt.mergedFigures;
   session.sourceFiles = rebuilt.entries;
   session.recommendedSplit = buildPdfRecommendedSplit(
     rebuilt.totalPages,
@@ -938,6 +1003,173 @@ function sanitizeFileSegment(raw: string): string {
     .slice(0, 36);
 }
 
+function stampMarginRuler(
+  page: ReturnType<PDFDocument['getPage']>,
+  font: Awaited<ReturnType<PDFDocument['embedFont']>>,
+): void {
+  try {
+    const rot = page.getRotation?.()?.angle ?? 0;
+    if (((rot % 360) + 360) % 360 !== 0) return;
+
+    const box = page.getCropBox?.() ?? page.getMediaBox();
+    const tickColor = rgb(0.66, 0.70, 0.76);
+    const fontSize = 5.5;
+    const tickLen = 3;
+
+    for (let pct = 10; pct <= 90; pct += 10) {
+      const label = String(pct);
+      const tw = font.widthOfTextAtSize(label, fontSize);
+
+      // Top & bottom horizontal ticks (X: 0..100 from left)
+      const xPos = box.x + (pct / 100) * box.width;
+      // Skip top-right zone where [#Page N] badge sits
+      if (pct < 85) {
+        page.drawLine({
+          start: { x: xPos, y: box.y + box.height },
+          end: { x: xPos, y: box.y + box.height - tickLen },
+          thickness: 0.45,
+          color: tickColor,
+          opacity: 0.75,
+        });
+        page.drawText(label, {
+          x: xPos - tw / 2,
+          y: box.y + box.height - tickLen - fontSize - 0.5,
+          size: fontSize,
+          font,
+          color: tickColor,
+          opacity: 0.85,
+        });
+      }
+      page.drawLine({
+        start: { x: xPos, y: box.y },
+        end: { x: xPos, y: box.y + tickLen },
+        thickness: 0.45,
+        color: tickColor,
+        opacity: 0.75,
+      });
+      page.drawText(label, {
+        x: xPos - tw / 2,
+        y: box.y + tickLen + 1,
+        size: fontSize,
+        font,
+        color: tickColor,
+        opacity: 0.85,
+      });
+
+      // Left & right vertical ticks (Y: 0..100 from top)
+      const yPos = box.y + (1 - pct / 100) * box.height;
+      page.drawLine({
+        start: { x: box.x, y: yPos },
+        end: { x: box.x + tickLen, y: yPos },
+        thickness: 0.45,
+        color: tickColor,
+        opacity: 0.75,
+      });
+      page.drawText(label, {
+        x: box.x + tickLen + 1,
+        y: yPos - fontSize / 2 + 0.5,
+        size: fontSize,
+        font,
+        color: tickColor,
+        opacity: 0.85,
+      });
+
+      page.drawLine({
+        start: { x: box.x + box.width, y: yPos },
+        end: { x: box.x + box.width - tickLen, y: yPos },
+        thickness: 0.45,
+        color: tickColor,
+        opacity: 0.75,
+      });
+      page.drawText(label, {
+        x: box.x + box.width - tickLen - tw - 1,
+        y: yPos - fontSize / 2 + 0.5,
+        size: fontSize,
+        font,
+        color: tickColor,
+        opacity: 0.85,
+      });
+    }
+  } catch {
+    // Ignore ruler stamping errors on unusual page geometries
+  }
+}
+
+function stampDetectedFigures(
+  page: ReturnType<PDFDocument['getPage']>,
+  boldFont: Awaited<ReturnType<PDFDocument['embedFont']>>,
+  figures: PdfDetectedFigure[],
+): void {
+  if (figures.length === 0) return;
+  try {
+    const rot = page.getRotation?.()?.angle ?? 0;
+    if (((rot % 360) + 360) % 360 !== 0) return;
+
+    const box = page.getCropBox?.() ?? page.getMediaBox();
+    const accent = rgb(0.31, 0.27, 0.90);
+    const white = rgb(1, 1, 1);
+    const fontSize = 7.5;
+    const padX = 3.5;
+    const padY = 1.8;
+
+    for (const fig of figures) {
+      const rx = box.x + fig.rect.x * box.width;
+      const rw = fig.rect.w * box.width;
+      const rh = fig.rect.h * box.height;
+      const ry = box.y + (1 - fig.rect.y - fig.rect.h) * box.height;
+
+      // Dashed frame (transparent interior so figure content stays 100% legible)
+      page.drawRectangle({
+        x: rx,
+        y: ry,
+        width: rw,
+        height: rh,
+        borderColor: accent,
+        borderWidth: 0.9,
+        borderDashArray: [3, 2],
+        borderOpacity: 0.78,
+      });
+
+      const tag = `[#${fig.id}]`;
+      const tw = boldFont.widthOfTextAtSize(tag, fontSize);
+      const badgeW = tw + padX * 2;
+      const badgeH = fontSize + padY * 2;
+
+      // For right-margin figures, anchor badge at top-right so it sits in open margin instead of touching question text
+      const preferRight = fig.rect.x + fig.rect.w > 0.65;
+      const rawBadgeX = preferRight ? rx + rw - badgeW : rx;
+      const badgeX = Math.max(box.x + 12, Math.min(box.x + box.width - badgeW - 12, rawBadgeX));
+      let badgeY = ry + rh + 1.5;
+      // Avoid top margin / [#Page N] badge area
+      if (badgeY + badgeH > box.y + box.height - 22) {
+        if (ry - badgeH - 1.5 >= box.y + 12) {
+          badgeY = ry - badgeH - 1.5;
+        } else {
+          badgeY = ry + rh - badgeH - 1;
+        }
+      }
+
+      page.drawRectangle({
+        x: badgeX,
+        y: badgeY,
+        width: badgeW,
+        height: badgeH,
+        color: accent,
+        opacity: 0.92,
+      });
+      page.drawText(tag, {
+        x: badgeX + padX,
+        y: badgeY + padY + 0.8,
+        size: fontSize,
+        font: boldFont,
+        color: white,
+      });
+    }
+  } catch {
+    // Ignore figure stamping errors
+  }
+}
+
 export async function buildPdfSliceBuffer(
   sessionId: string,
   opts: {
@@ -947,6 +1179,7 @@ export async function buildPdfSliceBuffer(
     aStart?: number;
     aEnd?: number;
     label?: string;
+    annotateFigures?: boolean;
   },
 ): Promise<{ buffer: Buffer; downloadName: string }> {
   const safeId = sanitizeSessionId(sessionId);
@@ -961,6 +1194,16 @@ export async function buildPdfSliceBuffer(
 
   const wantQuestion = opts.kind === 'question' || opts.kind === 'combined';
   const wantAnswer = opts.kind === 'answer' || opts.kind === 'combined';
+  const annotateFigures = opts.annotateFigures !== false;
+
+  const figuresByPage = new Map<number, PdfDetectedFigure[]>();
+  if (annotateFigures && Array.isArray(session.figures)) {
+    for (const fig of session.figures) {
+      const list = figuresByPage.get(fig.page) ?? [];
+      list.push(fig);
+      figuresByPage.set(fig.page, list);
+    }
+  }
 
   let qRange: [number, number] | null = null;
   let aRange: [number, number] | null = null;
@@ -976,8 +1219,16 @@ export async function buildPdfSliceBuffer(
     for (let p = qRange[0]; p <= qRange[1]; p += 1) indices.push(p - 1);
     const copied = await outDoc.copyPages(qDoc, indices);
     copied.forEach((page, idx) => {
+      const origPage = qRange![0] + idx;
       outDoc.addPage(page);
-      stampPageLabel(page, font, `[#Page ${qRange![0] + idx}]`, 'question');
+      if (annotateFigures) {
+        stampMarginRuler(page, font);
+        const pageFigs = figuresByPage.get(origPage);
+        if (pageFigs && pageFigs.length > 0) {
+          stampDetectedFigures(page, boldFont, pageFigs);
+        }
+      }
+      stampPageLabel(page, font, `[#Page ${origPage}]`, 'question');
     });
   }
 

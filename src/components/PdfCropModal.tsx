@@ -11,7 +11,14 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
+import type { PdfNormalizedRect } from '../../shared/types';
 import { getPdfjsLib, PDFJS_DOC_OPTIONS } from '../utils/pdfClient';
+
+export interface PdfCropResultMeta {
+  page: number;
+  rect: PdfNormalizedRect;
+  sourceKind: 'question' | 'answer';
+}
 
 interface PdfCropModalProps {
   open: boolean;
@@ -19,21 +26,29 @@ interface PdfCropModalProps {
   pdfFileName?: string;
   pageCount?: number;
   initialPage?: number;
+  initialCropRect?: PdfNormalizedRect;
+  title?: string;
   answerPdfUrl?: string;
   answerPageCount?: number;
   hintText?: string;
   onClose: () => void;
-  onCropped: (dataUrl: string) => Promise<void> | void;
+  onCropped: (dataUrl: string, meta?: PdfCropResultMeta) => Promise<void> | void;
 }
 
-interface CropRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
+type DragHandle = 'draw' | 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+interface DragState {
+  mode: DragHandle;
+  originNorm: { x: number; y: number };
+  startRect: PdfNormalizedRect;
 }
 
 const RENDER_DPI_SCALE = 2.0;
+const MIN_NORM_SIZE = 0.015;
+
+function clamp01(n: number): number {
+  return Math.max(0, Math.min(1, n));
+}
 
 export function PdfCropModal({
   open,
@@ -41,6 +56,8 @@ export function PdfCropModal({
   pdfFileName,
   pageCount: initialPageCount,
   initialPage = 1,
+  initialCropRect,
+  title,
   answerPdfUrl,
   answerPageCount,
   hintText,
@@ -59,9 +76,10 @@ export function PdfCropModal({
   const [submitting, setSubmitting] = useState(false);
 
   const [canvasDisplaySize, setCanvasDisplaySize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
-  const [cropRect, setCropRect] = useState<CropRect | null>(null);
+  const [cropRectNorm, setCropRectNorm] = useState<PdfNormalizedRect | null>(null);
   const [dragging, setDragging] = useState(false);
-  const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const dragStateRef = useRef<DragState | null>(null);
+  const pendingInitialCropRef = useRef<{ page: number; rect: PdfNormalizedRect } | null>(null);
 
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
   const loadingTaskRef = useRef<{ destroy: () => Promise<void> } | null>(null);
@@ -77,9 +95,15 @@ export function PdfCropModal({
     const startP = Math.max(1, initialPage || 1);
     setPageNum(startP);
     setPageInput(String(startP));
-    setCropRect(null);
+    if (initialCropRect) {
+      pendingInitialCropRef.current = { page: startP, rect: initialCropRect };
+      setCropRectNorm(initialCropRect);
+    } else {
+      pendingInitialCropRef.current = null;
+      setCropRectNorm(null);
+    }
     setError(null);
-  }, [open, initialPage, pdfUrl]);
+  }, [open, initialPage, initialCropRect, pdfUrl]);
 
   // ESC to close
   useEffect(() => {
@@ -97,7 +121,9 @@ export function PdfCropModal({
     let cancelled = false;
     setLoadingDoc(true);
     setError(null);
-    setCropRect(null);
+    if (!pendingInitialCropRef.current || sourceKind !== 'question') {
+      setCropRectNorm(null);
+    }
 
     const pdfjs = getPdfjsLib();
     const task = pdfjs.getDocument({
@@ -156,7 +182,16 @@ export function PdfCropModal({
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
 
     setRenderingPage(true);
-    setCropRect(null);
+    if (
+      sourceKind === 'question' &&
+      pendingInitialCropRef.current &&
+      pendingInitialCropRef.current.page === targetPage
+    ) {
+      setCropRectNorm(pendingInitialCropRef.current.rect);
+      pendingInitialCropRef.current = null;
+    } else {
+      setCropRectNorm(null);
+    }
 
     doc
       .getPage(targetPage)
@@ -205,63 +240,124 @@ export function PdfCropModal({
 
   const shownW = Math.round(canvasDisplaySize.w * displayZoom);
   const shownH = Math.round(canvasDisplaySize.h * displayZoom);
+  const cropRect =
+    cropRectNorm && shownW > 0 && shownH > 0
+      ? {
+          x: cropRectNorm.x * shownW,
+          y: cropRectNorm.y * shownH,
+          w: cropRectNorm.w * shownW,
+          h: cropRectNorm.h * shownH,
+        }
+      : null;
 
-  function getRelativePoint(e: React.PointerEvent<HTMLDivElement>): { x: number; y: number } {
+  function getNormalizedPoint(e: React.PointerEvent<HTMLDivElement>): { x: number; y: number } {
     const el = overlayRef.current;
     if (!el) return { x: 0, y: 0 };
     const rect = el.getBoundingClientRect();
-    const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-    const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
-    return { x, y };
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+    return {
+      x: clamp01((e.clientX - rect.left) / rect.width),
+      y: clamp01((e.clientY - rect.top) / rect.height),
+    };
+  }
+
+  function startDrag(e: React.PointerEvent<HTMLDivElement>, mode: DragHandle) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const overlay = overlayRef.current;
+    if (overlay) {
+      try {
+        overlay.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+    const pt = getNormalizedPoint(e);
+    const startRect: PdfNormalizedRect =
+      mode === 'draw' || !cropRectNorm
+        ? { x: pt.x, y: pt.y, w: 0, h: 0 }
+        : { ...cropRectNorm };
+    dragStateRef.current = { mode, originNorm: pt, startRect };
+    setDragging(true);
+    if (mode === 'draw') {
+      setCropRectNorm({ x: pt.x, y: pt.y, w: 0, h: 0 });
+    }
   }
 
   function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const pt = getRelativePoint(e);
-    dragOriginRef.current = pt;
-    setDragging(true);
-    setCropRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
+    startDrag(e, 'draw');
   }
 
   function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    if (!dragging || !dragOriginRef.current) return;
-    const pt = getRelativePoint(e);
-    const ox = dragOriginRef.current.x;
-    const oy = dragOriginRef.current.y;
-    setCropRect({
-      x: Math.min(ox, pt.x),
-      y: Math.min(oy, pt.y),
-      w: Math.abs(pt.x - ox),
-      h: Math.abs(pt.y - oy),
-    });
+    if (!dragging || !dragStateRef.current) return;
+    const { mode, originNorm, startRect } = dragStateRef.current;
+    const pt = getNormalizedPoint(e);
+
+    if (mode === 'draw') {
+      const x1 = Math.min(originNorm.x, pt.x);
+      const y1 = Math.min(originNorm.y, pt.y);
+      const x2 = Math.max(originNorm.x, pt.x);
+      const y2 = Math.max(originNorm.y, pt.y);
+      setCropRectNorm({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
+      return;
+    }
+
+    if (mode === 'move') {
+      const dx = pt.x - originNorm.x;
+      const dy = pt.y - originNorm.y;
+      const nextX = Math.max(0, Math.min(1 - startRect.w, startRect.x + dx));
+      const nextY = Math.max(0, Math.min(1 - startRect.h, startRect.y + dy));
+      setCropRectNorm({ x: nextX, y: nextY, w: startRect.w, h: startRect.h });
+      return;
+    }
+
+    let x1 = startRect.x;
+    let y1 = startRect.y;
+    let x2 = startRect.x + startRect.w;
+    let y2 = startRect.y + startRect.h;
+
+    if (mode.includes('w')) x1 = Math.min(x2 - MIN_NORM_SIZE, clamp01(pt.x));
+    if (mode.includes('e')) x2 = Math.max(x1 + MIN_NORM_SIZE, clamp01(pt.x));
+    if (mode.includes('n')) y1 = Math.min(y2 - MIN_NORM_SIZE, clamp01(pt.y));
+    if (mode.includes('s')) y2 = Math.max(y1 + MIN_NORM_SIZE, clamp01(pt.y));
+
+    setCropRectNorm({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
   }
 
   function handlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
     if (!dragging) return;
     setDragging(false);
-    dragOriginRef.current = null;
+    const wasDraw = dragStateRef.current?.mode === 'draw';
+    dragStateRef.current = null;
     try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+      overlayRef.current?.releasePointerCapture(e.pointerId);
     } catch {
       // ignore
     }
-    setCropRect((prev) => (prev && prev.w >= 12 && prev.h >= 12 ? prev : null));
+    if (wasDraw) {
+      setCropRectNorm((prev) => {
+        if (!prev) return null;
+        const pxW = prev.w * shownW;
+        const pxH = prev.h * shownH;
+        return pxW >= 12 && pxH >= 12 ? prev : null;
+      });
+    }
   }
 
   async function handleConfirmCrop() {
-    if (!cropRect || !canvasRef.current || !overlayRef.current) return;
+    if (!cropRectNorm || !canvasRef.current) return;
     const srcCanvas = canvasRef.current;
-    const overlayW = overlayRef.current.clientWidth || shownW;
-    const overlayH = overlayRef.current.clientHeight || shownH;
-    if (overlayW <= 0 || overlayH <= 0) return;
 
-    const scaleX = srcCanvas.width / overlayW;
-    const scaleY = srcCanvas.height / overlayH;
-    const sx = Math.max(0, Math.round(cropRect.x * scaleX));
-    const sy = Math.max(0, Math.round(cropRect.y * scaleY));
-    const sw = Math.max(1, Math.min(srcCanvas.width - sx, Math.round(cropRect.w * scaleX)));
-    const sh = Math.max(1, Math.min(srcCanvas.height - sy, Math.round(cropRect.h * scaleY)));
+    const sx = Math.max(0, Math.round(cropRectNorm.x * srcCanvas.width));
+    const sy = Math.max(0, Math.round(cropRectNorm.y * srcCanvas.height));
+    const sw = Math.max(
+      1,
+      Math.min(srcCanvas.width - sx, Math.round(cropRectNorm.w * srcCanvas.width)),
+    );
+    const sh = Math.max(
+      1,
+      Math.min(srcCanvas.height - sy, Math.round(cropRectNorm.h * srcCanvas.height)),
+    );
 
     const outCanvas = document.createElement('canvas');
     outCanvas.width = sw;
@@ -276,7 +372,11 @@ export function PdfCropModal({
     setSubmitting(true);
     setError(null);
     try {
-      await onCropped(dataUrl);
+      await onCropped(dataUrl, {
+        page: pageNum,
+        rect: cropRectNorm,
+        sourceKind,
+      });
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : '保存裁剪图片失败');
@@ -299,7 +399,7 @@ export function PdfCropModal({
           <div className="flex min-w-0 items-center gap-2">
             <Crop className="h-4 w-4 shrink-0 text-indigo-600" />
             <span className="truncate text-sm font-semibold text-slate-900">
-              原页查看与框选补图
+              {title ?? '原页查看与框选补图'}
             </span>
             {pdfFileName && (
               <span className="hidden truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 sm:inline">
@@ -418,8 +518,10 @@ export function PdfCropModal({
         {/* Instruction Strip */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-100 bg-indigo-50/50 px-4 py-2 text-xs text-indigo-900">
           <span>
-            在下方 PDF 页面上<strong>按住鼠标左键拖拽拉框</strong>即可截取配图
-            {hintText ? `（当前待补图提示：${hintText}）` : ''}
+            {cropRect
+              ? '可直接拖拽选框四边/四角微调，拖拽框内移动位置，或在空白处重新拉框'
+              : '在下方 PDF 页面上按住鼠标左键拖拽拉框即可截取配图'}
+            {hintText ? `（${hintText}）` : ''}
           </span>
           {cropRect && (
             <div className="flex items-center gap-2">
@@ -428,7 +530,7 @@ export function PdfCropModal({
               </span>
               <button
                 type="button"
-                onClick={() => setCropRect(null)}
+                onClick={() => setCropRectNorm(null)}
                 className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50"
               >
                 <RotateCcw className="h-3 w-3" />
@@ -445,7 +547,7 @@ export function PdfCropModal({
                 ) : (
                   <Check className="h-3 w-3" />
                 )}
-                <span>截取并插入此图</span>
+                <span>{initialCropRect ? '确认微调并替换' : '截取并插入此图'}</span>
               </button>
             </div>
           )}
@@ -489,20 +591,54 @@ export function PdfCropModal({
                 className="block"
               />
 
-              {/* Selection Rectangle Overlay */}
+              {/* Selection Rectangle Overlay with Move & 8-Handle Resize */}
               {cropRect && cropRect.w > 2 && cropRect.h > 2 && (
-                <>
+                <div
+                  onPointerDown={(e) => startDrag(e, 'move')}
+                  style={{
+                    left: `${cropRect.x}px`,
+                    top: `${cropRect.y}px`,
+                    width: `${cropRect.w}px`,
+                    height: `${cropRect.h}px`,
+                    boxShadow: '0 0 0 9999px rgba(15, 23, 42, 0.35)',
+                  }}
+                  className="absolute cursor-move border-2 border-indigo-500 bg-indigo-500/10"
+                >
+                  {/* 4 Corner Handles */}
                   <div
-                    style={{
-                      left: `${cropRect.x}px`,
-                      top: `${cropRect.y}px`,
-                      width: `${cropRect.w}px`,
-                      height: `${cropRect.h}px`,
-                      boxShadow: '0 0 0 9999px rgba(15, 23, 42, 0.35)',
-                    }}
-                    className="pointer-events-none absolute border-2 border-indigo-500 bg-indigo-500/10"
+                    onPointerDown={(e) => startDrag(e, 'nw')}
+                    className="absolute -left-1.5 -top-1.5 h-3 w-3 cursor-nwse-resize rounded-sm border border-indigo-600 bg-white shadow-xs"
                   />
-                </>
+                  <div
+                    onPointerDown={(e) => startDrag(e, 'ne')}
+                    className="absolute -right-1.5 -top-1.5 h-3 w-3 cursor-nesw-resize rounded-sm border border-indigo-600 bg-white shadow-xs"
+                  />
+                  <div
+                    onPointerDown={(e) => startDrag(e, 'sw')}
+                    className="absolute -bottom-1.5 -left-1.5 h-3 w-3 cursor-nesw-resize rounded-sm border border-indigo-600 bg-white shadow-xs"
+                  />
+                  <div
+                    onPointerDown={(e) => startDrag(e, 'se')}
+                    className="absolute -bottom-1.5 -right-1.5 h-3 w-3 cursor-nwse-resize rounded-sm border border-indigo-600 bg-white shadow-xs"
+                  />
+                  {/* 4 Edge Handles */}
+                  <div
+                    onPointerDown={(e) => startDrag(e, 'n')}
+                    className="absolute -top-1 left-2 right-2 h-2 cursor-ns-resize"
+                  />
+                  <div
+                    onPointerDown={(e) => startDrag(e, 's')}
+                    className="absolute -bottom-1 left-2 right-2 h-2 cursor-ns-resize"
+                  />
+                  <div
+                    onPointerDown={(e) => startDrag(e, 'w')}
+                    className="absolute -left-1 bottom-2 top-2 w-2 cursor-ew-resize"
+                  />
+                  <div
+                    onPointerDown={(e) => startDrag(e, 'e')}
+                    className="absolute -right-1 bottom-2 top-2 w-2 cursor-ew-resize"
+                  />
+                </div>
               )}
             </div>
           </div>

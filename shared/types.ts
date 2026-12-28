@@ -207,6 +207,10 @@ export interface DocxImageInfo {
   warning?: string;
   url: string;
   paragraphIndices: number[];
+  sourcePage?: number;
+  cropRect?: PdfNormalizedRect;
+  autoSource?: 'figure' | 'ai_crop';
+  figureId?: string;
 }
 
 export interface DocxParagraph {
@@ -236,6 +240,20 @@ export interface RecommendedSplit {
 
 export type SourceDocKind = 'docx' | 'pdf';
 
+export interface PdfNormalizedRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PdfDetectedFigure {
+  id: string;
+  page: number;
+  rect: PdfNormalizedRect;
+  kind: 'image' | 'form' | 'vector';
+}
+
 export interface PdfChapterSpan {
   index: number;
   title: string;
@@ -262,6 +280,7 @@ export interface SessionSourceFileEntry {
   endPage?: number;
   pageCount?: number;
   chapters?: PdfChapterSpan[];
+  figures?: PdfDetectedFigure[];
   startParagraph?: number;
   endParagraph?: number;
   paragraphCount?: number;
@@ -301,6 +320,7 @@ export interface DocxSessionSummary {
   pageCount?: number;
   pdfUrl?: string;
   chapters?: PdfChapterSpan[];
+  figures?: PdfDetectedFigure[];
   sourceFiles?: SessionSourceFileEntry[];
   answerFile?: AttachedAnswerFileInfo;
 }

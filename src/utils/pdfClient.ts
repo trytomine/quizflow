@@ -1,11 +1,19 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { PdfBatchPlan, PdfChapterSpan, SessionSourceFileEntry } from '../../shared/types';
+import { detectFiguresFromPdfPageData } from '../../shared/pdf-figures';
+import type {
+  PdfBatchPlan,
+  PdfChapterSpan,
+  PdfDetectedFigure,
+  PdfNormalizedRect,
+  SessionSourceFileEntry,
+} from '../../shared/types';
 
 export interface NormalizedUploadFile {
   fileName: string;
   base64: string;
   chapters?: PdfChapterSpan[];
+  figures?: PdfDetectedFigure[];
 }
 
 export function sortFilesNaturally(files: File[]): File[] {
@@ -225,12 +233,13 @@ function groupTextItemsIntoLines(
 }
 
 /**
- * Inspect a PDF ArrayBuffer in browser via pdfjs-dist and auto-detect
- * chapter page spans (handling mid-page chapter starts so shared boundary pages are preserved).
+ * Inspect a PDF ArrayBuffer in browser via pdfjs-dist in a single pass:
+ * - Auto-detect chapter page spans (handling mid-page chapter starts)
+ * - Auto-detect embedded figures (raster images, large vector Forms, inline vector drawings)
  */
-export async function detectPdfChaptersFromBuffer(
+export async function inspectPdfFromBuffer(
   data: ArrayBuffer,
-): Promise<{ pageCount: number; chapters: PdfChapterSpan[] }> {
+): Promise<{ pageCount: number; chapters: PdfChapterSpan[]; figures: PdfDetectedFigure[] }> {
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(data.slice(0)),
     ...PDFJS_DOC_OPTIONS,
@@ -240,7 +249,8 @@ export async function detectPdfChaptersFromBuffer(
   try {
     const pageCount = pdfDoc.numPages;
 
-    // 1. Try PDF Outline (bookmarks) first if it has >= 2 chapter-like entries
+    // 1. Try PDF Outline (bookmarks) first for chapters if it has >= 2 entries
+    let outlineChapters: PdfChapterSpan[] | null = null;
     try {
       const outline = await pdfDoc.getOutline();
       if (Array.isArray(outline) && outline.length >= 2) {
@@ -268,7 +278,7 @@ export async function detectPdfChaptersFromBuffer(
         }
         if (outlineHits.length >= 2) {
           outlineHits.sort((a, b) => a.page - b.page);
-          const chapters: PdfChapterSpan[] = outlineHits.map((h, i) => {
+          outlineChapters = outlineHits.map((h, i) => {
             const next = outlineHits[i + 1];
             const endPage = next ? Math.max(h.page, next.page - 1) : pageCount;
             return {
@@ -279,21 +289,26 @@ export async function detectPdfChaptersFromBuffer(
               endPage,
             };
           });
-          return { pageCount, chapters };
         }
       }
     } catch {
       // fallback to visual text scan
     }
 
-    // 2. Scan page text lines in parallel batches of 6
+    // 2. Scan page text lines + operator lists in parallel batches of 6
     const rawHits: Array<{
       page: number;
       title: string;
       chapterKey: string;
       midPageStart: boolean;
     }> = [];
+    const rawFigures: Array<{
+      page: number;
+      rect: PdfNormalizedRect;
+      kind: 'image' | 'form' | 'vector';
+    }> = [];
 
+    const opsMap = pdfjsLib.OPS as unknown as Record<string, number>;
     const BATCH = 6;
     for (let start = 1; start <= pageCount; start += BATCH) {
       const end = Math.min(pageCount, start + BATCH - 1);
@@ -303,10 +318,18 @@ export async function detectPdfChaptersFromBuffer(
           const page = await pdfDoc.getPage(pageNum);
           try {
             const viewport = page.getViewport({ scale: 1 });
-            const textContent = await page.getTextContent();
-            const lines = groupTextItemsIntoLines(
-              textContent.items as Array<{ str?: string; transform?: number[] }>,
-            );
+            const [textContent, opList] = await Promise.all([
+              page.getTextContent(),
+              page.getOperatorList().catch(() => null),
+            ]);
+
+            const textItems = textContent.items as Array<{
+              str?: string;
+              transform?: number[];
+              width?: number;
+              height?: number;
+            }>;
+
             const hitsOnPage: Array<{
               page: number;
               title: string;
@@ -314,36 +337,64 @@ export async function detectPdfChaptersFromBuffer(
               midPageStart: boolean;
             }> = [];
 
-            for (let li = 0; li < lines.length; li += 1) {
-              const matched = matchChapterHeading(lines[li].text);
-              if (!matched) continue;
+            if (!outlineChapters) {
+              const lines = groupTextItemsIntoLines(textItems);
+              for (let li = 0; li < lines.length; li += 1) {
+                const matched = matchChapterHeading(lines[li].text);
+                if (!matched) continue;
 
-              // Count substantial lines above this heading (excluding bare page numbers / "参考答案")
-              const substantialAbove = lines
-                .slice(0, li)
-                .filter(
-                  (above) =>
-                    !/^\d{1,3}$/.test(above.text) &&
-                    !/^参\s*考\s*答\s*案$/.test(above.text) &&
-                    above.text.length >= 3,
-                ).length;
+                const substantialAbove = lines
+                  .slice(0, li)
+                  .filter(
+                    (above) =>
+                      !/^\d{1,3}$/.test(above.text) &&
+                      !/^参\s*考\s*答\s*案$/.test(above.text) &&
+                      above.text.length >= 3,
+                  ).length;
 
-              const midPageStart = lines[li].y < viewport.height * 0.85 && substantialAbove >= 2;
-              hitsOnPage.push({
-                page: pageNum,
-                title: matched.title,
-                chapterKey: matched.chapterKey,
-                midPageStart,
-              });
-              // Usually at most 1-2 chapter headings per page
+                const midPageStart = lines[li].y < viewport.height * 0.85 && substantialAbove >= 2;
+                hitsOnPage.push({
+                  page: pageNum,
+                  title: matched.title,
+                  chapterKey: matched.chapterKey,
+                  midPageStart,
+                });
+              }
             }
-            return hitsOnPage;
+
+            const pageFigs = opList
+              ? detectFiguresFromPdfPageData({
+                  fnArray: opList.fnArray,
+                  argsArray: opList.argsArray,
+                  textItems,
+                  viewportWidth: viewport.width,
+                  viewportHeight: viewport.height,
+                  viewportTransform: viewport.transform,
+                  ops: opsMap,
+                }).map((f) => ({ page: pageNum, rect: f.rect, kind: f.kind }))
+              : [];
+
+            return { hitsOnPage, pageFigs };
           } finally {
             page.cleanup();
           }
         }),
       );
-      for (const list of batchResults) rawHits.push(...list);
+      for (const res of batchResults) {
+        rawHits.push(...res.hitsOnPage);
+        rawFigures.push(...res.pageFigs);
+      }
+    }
+
+    const figures: PdfDetectedFigure[] = rawFigures.map((f, idx) => ({
+      id: `F${idx + 1}`,
+      page: f.page,
+      rect: f.rect,
+      kind: f.kind,
+    }));
+
+    if (outlineChapters) {
+      return { pageCount, chapters: outlineChapters, figures };
     }
 
     // Deduplicate same chapterKey appearing consecutively (e.g. running header)
@@ -356,7 +407,7 @@ export async function detectPdfChaptersFromBuffer(
     }
 
     if (deduped.length < 2) {
-      return { pageCount, chapters: [] };
+      return { pageCount, chapters: [], figures };
     }
 
     const chapters: PdfChapterSpan[] = deduped.map((cur, idx) => {
@@ -376,10 +427,107 @@ export async function detectPdfChaptersFromBuffer(
       };
     });
 
-    return { pageCount, chapters };
+    return { pageCount, chapters, figures };
   } finally {
     await loadingTask.destroy();
   }
+}
+
+export async function detectPdfChaptersFromBuffer(
+  data: ArrayBuffer,
+): Promise<{ pageCount: number; chapters: PdfChapterSpan[] }> {
+  const { pageCount, chapters } = await inspectPdfFromBuffer(data);
+  return { pageCount, chapters };
+}
+
+export interface PdfCropRequest {
+  key: string;
+  page: number;
+  rect: PdfNormalizedRect;
+}
+
+/**
+ * Render each referenced page of a clean original PDF once onto an offscreen canvas
+ * and crop all requested normalized bounding boxes into PNG data URLs.
+ */
+export async function renderAndCropPdfRegions(
+  pdfUrl: string,
+  requests: PdfCropRequest[],
+  scale = 2.0,
+): Promise<Map<string, string>> {
+  const results = new Map<string, string>();
+  if (!pdfUrl || requests.length === 0) return results;
+
+  const byPage = new Map<number, PdfCropRequest[]>();
+  for (const req of requests) {
+    const p = Math.max(1, Math.floor(req.page));
+    const list = byPage.get(p) ?? [];
+    list.push(req);
+    byPage.set(p, list);
+  }
+
+  const loadingTask = pdfjsLib.getDocument({
+    url: pdfUrl,
+    ...PDFJS_DOC_OPTIONS,
+  });
+
+  try {
+    const pdfDoc = await loadingTask.promise;
+    const pageNums = Array.from(byPage.keys()).sort((a, b) => a - b);
+
+    for (const pageNum of pageNums) {
+      if (pageNum < 1 || pageNum > pdfDoc.numPages) continue;
+      const pageReqs = byPage.get(pageNum);
+      if (!pageReqs || pageReqs.length === 0) continue;
+
+      const page = await pdfDoc.getPage(pageNum);
+      try {
+        const viewport = page.getViewport({ scale });
+        const pageCanvas = document.createElement('canvas');
+        pageCanvas.width = Math.max(1, Math.floor(viewport.width));
+        pageCanvas.height = Math.max(1, Math.floor(viewport.height));
+        const ctx = pageCanvas.getContext('2d');
+        if (!ctx) continue;
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
+
+        await page.render({
+          canvasContext: ctx,
+          viewport,
+          canvas: pageCanvas,
+        }).promise;
+
+        for (const req of pageReqs) {
+          const x = Math.max(0, Math.min(1, req.rect.x));
+          const y = Math.max(0, Math.min(1, req.rect.y));
+          const w = Math.max(0.01, Math.min(1 - x, req.rect.w));
+          const h = Math.max(0.01, Math.min(1 - y, req.rect.h));
+
+          const sx = Math.max(0, Math.floor(x * pageCanvas.width));
+          const sy = Math.max(0, Math.floor(y * pageCanvas.height));
+          const sw = Math.max(1, Math.min(pageCanvas.width - sx, Math.ceil(w * pageCanvas.width)));
+          const sh = Math.max(1, Math.min(pageCanvas.height - sy, Math.ceil(h * pageCanvas.height)));
+
+          const outCanvas = document.createElement('canvas');
+          outCanvas.width = sw;
+          outCanvas.height = sh;
+          const outCtx = outCanvas.getContext('2d');
+          if (!outCtx) continue;
+          outCtx.fillStyle = '#FFFFFF';
+          outCtx.fillRect(0, 0, sw, sh);
+          outCtx.drawImage(pageCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+          results.set(req.key, outCanvas.toDataURL('image/png'));
+        }
+      } finally {
+        page.cleanup();
+      }
+    }
+  } finally {
+    await loadingTask.destroy().catch(() => undefined);
+  }
+
+  return results;
 }
 
 function extractSequenceKey(fileName: string): string | null {
